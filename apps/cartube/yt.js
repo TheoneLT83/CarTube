@@ -364,10 +364,4 @@ function clock(ms) {
     return h ? h + ':' + p(m) + ':' + p(ss) : m + ':' + p(ss);
 }
 
-/* The "Video while driving" drive lock. armed: whether the picture may show now. on: the setting. moving: the car
- * drives. It arms while parked (or stays armed from the app's start, when the setting was already on - set earlier
- * while parked, so it holds across restarts without stopping again); a switch-on while moving does not arm, so the
- * picture cannot be brought up mid-drive, while switching the setting off drops it at once. */
-function driveLock(armed, on, moving) { return moving ? armed && on : on; }
-
-module.exports = { Ctl, Model, clock, driveLock, SOCKET, FEEDS, FEED_MAX, SHELF_MAX };
+module.exports = { Ctl, Model, clock, SOCKET, FEEDS, FEED_MAX, SHELF_MAX };

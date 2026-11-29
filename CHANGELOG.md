@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.9 (app)
+
+- **Video while driving** takes effect the moment you switch it on, parked or moving - no stop needed, even mid-drive.
+  Off, the picture stops while driving and the sound plays on. (For a car coded for video in motion, at your own risk.)
+
 ## 1.0.8 (app)
 
 - **Video while driving** no longer needs a stop at the start of every drive: once the setting is on (set earlier

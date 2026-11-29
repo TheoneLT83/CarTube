@@ -12,7 +12,7 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { Ctl, Model, clock, driveLock } = require('../../apps/cartube/yt');
+const { Ctl, Model, clock } = require('../../apps/cartube/yt');
 
 const quiet = { info() {}, warn() {}, error(m, e) { throw e || new Error(m); } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -468,21 +468,16 @@ async function appFrames() {
         const seeks = d.cmds('seek').length;
         await sleep(300); await hu.loopFn();                 // (an unchanged model redraws within 250 ms)
         assert.ok(!frame().vrect, 'no video while driving');
-        // Video while driving on (a car coded for video in motion): switched on while moving, it waits for a stop;
-        // switched on while parked, the picture stays while moving
+        // Video while driving on (a car coded for video in motion): the picture shows while moving at once, even
+        // switched on mid-drive - no stop needed
         hu.ctx.settings.set('video_driving', true);
         await sleep(300); await hu.loopFn();
-        assert.ok(!frame().vrect, 'Video while driving switched on while moving: no picture until parked');
-        speedH({ speedVehicleCentreOfGravity: 0 });
-        await sleep(300); await hu.loopFn();
-        speedH({ speedVehicleCentreOfGravity: 50 * 64 });
-        await sleep(300); await hu.loopFn();
-        assert.ok(frame().vrect, 'Video while driving: video while moving');
+        assert.ok(frame().vrect, 'Video while driving switched on while moving: the picture shows at once');
         assert.deepStrictEqual(d.cmds('video').slice(-1)[0], { cmd: 'video', on: true }, 'Video while driving: video on');
         hu.ctx.settings.set('video_driving', false);
         await sleep(300); await hu.loopFn();
-        assert.ok(!frame().vrect, 'setting off: no video while driving again');
-        console.log('ok   Video while driving setting keeps the picture while moving');
+        assert.ok(!frame().vrect, 'setting off while moving: no video, at once');
+        console.log('ok   Video while driving setting shows the picture while moving at once');
         // driving: full screen left, the page player with big controls (sound only)
         ['p:rw', 'p:play', 'p:ff'].forEach((k) => assert.ok(disp.pageTargets.some((t) => t.key === k && t.w >= 120 && t.w < 300), 'driving control ' + k + ': ' + keys()));
         disp.pageTargets.find((t) => t.key === 'p:ff').run();
@@ -784,27 +779,4 @@ function channelSearch() {
     console.log('ok   channel search: a letter = the names starting with it, a word = the names (or handles) holding it');
 }
 
-function driveLockTest() {
-    // armed from the app's start when the setting was already on (set earlier while parked): the picture stays
-    // while moving, no stop needed
-    let a = true;                                   // videoDrivingOk at start, setting on
-    a = driveLock(a, true, true);                   // moving
-    assert.ok(a, 'setting on at start: armed while moving, no stop');
-    // the setting off drops the picture at once, even while moving
-    a = driveLock(a, false, true);
-    assert.ok(!a, 'setting off while moving: dropped at once');
-    // switched back on while moving: not armed until a stop
-    a = driveLock(a, true, true);
-    assert.ok(!a, 'switched on while moving: waits for a stop');
-    a = driveLock(a, true, false);                  // parked with it on: arms
-    assert.ok(a, 'parked with it on: armed');
-    a = driveLock(a, true, true);                   // and stays while moving
-    assert.ok(a, 'stays while moving after arming');
-    // off at start: never armed while moving
-    let b = false;
-    b = driveLock(b, false, true);
-    assert.ok(!b, 'off at start: no picture while moving');
-    console.log('ok   Video while driving: the drive lock arms when parked or on at start, not switched on mid-drive');
-}
-
-clientAndModel().then(appFrames).then(channelSearch).then(extrasModel).then(driveLockTest).then(() => process.exit(0), (e) => { console.error('FAIL', e); process.exit(1); });
+clientAndModel().then(appFrames).then(channelSearch).then(extrasModel).then(() => process.exit(0), (e) => { console.error('FAIL', e); process.exit(1); });
