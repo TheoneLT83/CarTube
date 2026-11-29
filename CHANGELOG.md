@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.8 (app)
+
+- **Video while driving** no longer needs a stop at the start of every drive: once the setting is on (set earlier
+  while parked), the picture stays while moving from the moment CarTube opens. Switching the setting on *while
+  moving* still waits for a stop, so the picture cannot be brought up mid-drive; switching it off still drops it at
+  once. (For a car coded for video in motion, as before.)
+
 ## 1.0.7 (app) and 1.2.0 (service)
 
 RideTube's service 0.5.7 and 0.5.8 (JustAnotherPU), with CarTube's parts kept:

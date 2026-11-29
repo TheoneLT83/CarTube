@@ -12,7 +12,7 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { Ctl, Model, clock } = require('../../apps/cartube/yt');
+const { Ctl, Model, clock, driveLock } = require('../../apps/cartube/yt');
 
 const quiet = { info() {}, warn() {}, error(m, e) { throw e || new Error(m); } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -784,4 +784,27 @@ function channelSearch() {
     console.log('ok   channel search: a letter = the names starting with it, a word = the names (or handles) holding it');
 }
 
-clientAndModel().then(appFrames).then(channelSearch).then(extrasModel).then(() => process.exit(0), (e) => { console.error('FAIL', e); process.exit(1); });
+function driveLockTest() {
+    // armed from the app's start when the setting was already on (set earlier while parked): the picture stays
+    // while moving, no stop needed
+    let a = true;                                   // videoDrivingOk at start, setting on
+    a = driveLock(a, true, true);                   // moving
+    assert.ok(a, 'setting on at start: armed while moving, no stop');
+    // the setting off drops the picture at once, even while moving
+    a = driveLock(a, false, true);
+    assert.ok(!a, 'setting off while moving: dropped at once');
+    // switched back on while moving: not armed until a stop
+    a = driveLock(a, true, true);
+    assert.ok(!a, 'switched on while moving: waits for a stop');
+    a = driveLock(a, true, false);                  // parked with it on: arms
+    assert.ok(a, 'parked with it on: armed');
+    a = driveLock(a, true, true);                   // and stays while moving
+    assert.ok(a, 'stays while moving after arming');
+    // off at start: never armed while moving
+    let b = false;
+    b = driveLock(b, false, true);
+    assert.ok(!b, 'off at start: no picture while moving');
+    console.log('ok   Video while driving: the drive lock arms when parked or on at start, not switched on mid-drive');
+}
+
+clientAndModel().then(appFrames).then(channelSearch).then(extrasModel).then(driveLockTest).then(() => process.exit(0), (e) => { console.error('FAIL', e); process.exit(1); });

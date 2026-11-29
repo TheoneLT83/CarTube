@@ -52,7 +52,7 @@ const { HMI, PAGE, ID8 } = require('./kit/display');
 const { listSheet, cardSheet } = require('./kit/sheet');
 const { keyboardSheet } = require('./kit/keyboard');
 const Parked = require('./kit/parked');
-const { Ctl, Model, clock, SOCKET, FEEDS, SHELF_MAX } = require('./yt');
+const { Ctl, Model, clock, driveLock, SOCKET, FEEDS, SHELF_MAX } = require('./yt');
 const { spell } = require('./speller');
 
 const W = PAGE.w, H = PAGE.h;                             // 1600 x 520 (iDrive 8: 2080 x 520)
@@ -81,12 +81,13 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const parked = Parked.watch(ctx, log, { strict: true });
-        // the drive lock: Video while driving counts only once switched on while parked, so a press while moving
-        // cannot bring the picture up; switching it off works at once
-        let videoDrivingOk = false;
+        // the drive lock: Video while driving comes up when the setting was already on at the app's start (set
+        // earlier while parked, so it holds across restarts without stopping again) or is switched on while parked;
+        // a press that switches it on while moving cannot bring the picture up, switching it off works at once
+        let videoDrivingOk = settings.get('video_driving') === true;
         const noVideo = () => {
-            const on = settings.get('video_driving') === true, moving = parked.moving();
-            videoDrivingOk = moving ? videoDrivingOk && on : on;
+            const moving = parked.moving();
+            videoDrivingOk = driveLock(videoDrivingOk, settings.get('video_driving') === true, moving);
             return moving && !videoDrivingOk;
         };
 
