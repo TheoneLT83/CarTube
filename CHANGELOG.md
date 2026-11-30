@@ -10,6 +10,8 @@ RideTube's service 0.5.9 (JustAnotherPU), and two of pinguinooo's RideTube Plus 
 - The health check names the yt-dlp the fetches use ("(updated)" or "(bundled)").
 - **Typing while driving** (a setting, off by default): the keyboard in any gear, at your own risk.
 - **No internet**: a page that could not load says to connect the phone hotspot, and loads again once online.
+- A new look, as in every app: tabs and buttons in normal case ("Pause", "Full screen"), the chosen tab lit from below
+  with a glowing line, buttons with smaller corners and thin edges, Play/Pause lit in the theme's colour.
 
 ## 1.0.9 (app)
 
