@@ -2,9 +2,8 @@
 
 ## 1.0.10 (app) and 1.2.1 (service)
 
-RideTube's service 0.5.9 and its cluster list (JustAnotherPU), and two of pinguinooo's RideTube Plus settings:
+RideTube's service 0.5.9 (JustAnotherPU), and two of pinguinooo's RideTube Plus settings:
 
-- **Up next on the cluster and head-up display**: the video playing and the next ones of its row, shelf or list.
 - **Sound after a pause**: when the car kept CarTube's sound on a connection of its own, the service makes a new one
   (before, nothing played until play was pressed again).
 - Resuming paused far into a video no longer replays its first part past its end.

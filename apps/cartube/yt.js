@@ -254,7 +254,7 @@ class Model {
         return false;
     }
     /** it: the tile tapped ({title, channel}), else the lists' item: shown until the daemon says its own title */
-    /** o: { quality, skip, next } (the settings, the videos after it), sent as they are */
+    /** o: { quality, skip } (the settings), sent as they are */
     play(id, rect, fill, it, o) {
         const r = it || this.item(id);
         this.id = id; this.title = r ? String(r.title || '') : ''; this.channel = r ? String(r.channel || '') : ''; this.state = 'preparing'; this.pct = 0; this.elapsed = 0; this.total = 0; this.error = null; this.retry = 0;
