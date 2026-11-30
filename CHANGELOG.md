@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.10 (app) and 1.2.1 (service)
+
+RideTube's service 0.5.9 and its cluster list (JustAnotherPU), and two of pinguinooo's RideTube Plus settings:
+
+- **Up next on the cluster and head-up display**: the video playing and the next ones of its row, shelf or list.
+- **Sound after a pause**: when the car kept CarTube's sound on a connection of its own, the service makes a new one
+  (before, nothing played until play was pressed again).
+- Resuming paused far into a video no longer replays its first part past its end.
+- The health check names the yt-dlp the fetches use ("(updated)" or "(bundled)").
+- **Typing while driving** (a setting, off by default): the keyboard in any gear, at your own risk.
+- **No internet**: a page that could not load says to connect the phone hotspot, and loads again once online.
+
 ## 1.0.9 (app)
 
 - **Video while driving** takes effect the moment you switch it on, parked or moving - no stop needed, even mid-drive.

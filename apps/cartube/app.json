@@ -7,7 +7,7 @@
     "loggingId": "CTB8",
     "description": "Video in the car, for iDrive 8: an unofficial client for YouTube. Your Home, Subscriptions and Watch later (signed in on the car), search with an on-screen keyboard, channels and chapters; the sound through the car's media player, the picture only while parked (a podcast view while driving). Touch only. Needs the cartube-d tool and the GPU renderer (mgu-render)."
   },
-  "version": "1.0.9",
+  "version": "1.0.10",
   "license": "GPL-3.0-or-later",
   "vendor": "custom",
   "loggingId": "OAC1",
@@ -178,6 +178,12 @@
     {
       "key": "video_driving",
       "label": "Video while driving - at your own risk, only for a car coded for video in motion (passengers)",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "typing_driving",
+      "label": "Typing while driving - at your own risk (off: only while parked)",
       "type": "bool",
       "default": false
     },

@@ -39,6 +39,7 @@ const calls = [];
 let conns = [{ mainConnectionID: 7, sourceID: 1046, sinkID: 1024 }, { mainConnectionID: 15, sourceID: 129, sinkID: 387 }];
 let nextConn = 20;
 let slowPlayFile = 0;
+let hudAnswer = null;   // createPlaylist: null answers OK; 'throw' throws; else that EntError
 const subs = {};
 const someip = {
     buildProxy: async (cfg, inst) => ({
@@ -55,6 +56,8 @@ const someip = {
             if (m === 'connect') { const id = nextConn++; conns.push({ mainConnectionID: id, sourceID: a.sourceID }); return { mainConnectionID: id, amError: 'E_OK' }; }
             if (m === 'disconnect') { conns = conns.filter((c) => c.mainConnectionID !== a.mainConnectionID); return { amError: 'E_OK' }; }
             if (m === 'playFile' && slowPlayFile) await sleep(slowPlayFile);
+            if (m === 'createPlaylist' && hudAnswer === 'throw') throw new Error('no such method');
+            if (m === 'createPlaylist' && hudAnswer) return { EntError: hudAnswer };
             return { EntError: 'OK' };
         }
     })
@@ -213,6 +216,57 @@ async function main() {
         assert.strictEqual(fs.statSync(path.join(cache, 'DemoVideo01')).mode & 0o777, 0o711, 'an old 0700 folder opened up');
         await waitUntil(() => ytdecLines().length > 0);
         assert.ok(ytdecLines()[0].endsWith('argv --dir ' + path.join(cache, 'DemoVideo01') + ' --rect 1836x504 --fill --log ' + path.join(tmp, 'ytdec.log')), ytdecLines()[0]);
+    });
+
+    await t('cluster list: this video then play\'s next, given just before playFile; ids checked, at most 5; the list mode once', async () => {
+        c.clear(); calls.length = 0; setMode('ok');
+        const ok = (n) => ({ id: 'NextVideo0' + n, title: 'N' + n, channel: 'K' + n });
+        c.send({ cmd: 'play', id: 'DemoVideo01', rect: '1836x504', fill: true,
+            next: [{ id: 'NextVideo01', title: 'Two\nlines\u0007', channel: 7 }, { id: 'bad id' }, 'NextVideo09', { id: ['NextVideo08'] }, null, ok(2), ok(3), ok(4), ok(5), ok(6)] });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'playing');
+        const order = calls.filter((x) => ['createPlaylist', 'playFile'].indexOf(x.m) >= 0).map((x) => x.m);
+        assert.deepStrictEqual(order, ['createPlaylist', 'playFile'], 'the list goes in before the file');
+        const cp = called('createPlaylist')[0];
+        assert.strictEqual(cp.inst, 'OapGenericMedia');
+        const text = (it, k) => it.metadata.find((m) => m.key === k).value.stringValue;
+        const l = cp.a.newPlaylist;
+        assert.deepStrictEqual(l.map((it) => [it.pos, it.id.toString('ascii'), text(it, 'TITLE'), text(it, 'ARTIST')]), [
+            [0, 'DemoVideo01', 'T DemoVideo01', 'C'],
+            [1, 'NextVideo01', 'Two lines', '7'],
+            [2, 'NextVideo02', 'N2', 'K2'], [3, 'NextVideo03', 'N3', 'K3'], [4, 'NextVideo04', 'N4', 'K4'], [5, 'NextVideo05', 'N5', 'K5']]);
+        const modes = called('setCombiListMode').length;
+        assert.ok(modes <= 1, 'the mode at most once for this player');
+        calls.length = 0;
+        c.send({ cmd: 'play', id: 'DemoVideo01', rect: '1836x504', fill: true });   // no next: this video alone
+        await waitUntil(() => called('playFile').length > 0);
+        assert.deepStrictEqual(called('createPlaylist')[0].a.newPlaylist.map((it) => it.id.toString('ascii')), ['DemoVideo01']);
+        assert.strictEqual(called('setCombiListMode').length, 0, 'not again');
+        assert.strictEqual(d.audio.hudMode, d.audio.mp);
+    });
+
+    await t('cluster list: a player that refuses it or lacks it: logged once, playback goes on, not asked again', async () => {
+        for (const answer of ['NOT_SUPPORTED', 'throw']) {
+            c.clear(); calls.length = 0; setMode('ok'); d.hudOff = false; hudAnswer = answer;
+            const n = logs.length;
+            c.send({ cmd: 'play', id: 'DemoVideo01', rect: '1836x504', fill: true, next: [{ id: 'NextVideo01', title: 'N1' }] });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'playing');
+            assert.strictEqual(called('playFile').length, 1, answer + ': played all the same');
+            assert.ok(logs.slice(n).some((l) => /cluster list: off \(.*(NOT_SUPPORTED|no such method)\)/.test(l)), answer + ': ' + logs.slice(n).join(' | '));
+            assert.strictEqual(d.hudOff, true);
+            calls.length = 0;
+            c.send({ cmd: 'play', id: 'DemoVideo01', rect: '1836x504', fill: true });
+            await waitUntil(() => called('playFile').length > 0);
+            assert.strictEqual(called('createPlaylist').length, 0, answer + ': not asked again');
+        }
+        hudAnswer = null; d.hudOff = false;
+    });
+
+    await t('the source\'s name is the car\'s ("Online source"): setDeviceInfoName is never sent (the car kept the name empty)', async () => {
+        c.clear(); calls.length = 0; setMode('ok');
+        c.send({ cmd: 'play', id: 'DemoVideo01', rect: '1836x504', fill: true });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'playing');
+        assert.strictEqual(called('setDeviceInfoName').length, 0);
+        assert.deepStrictEqual(calls.filter((x) => ['createPlaylist', 'playFile'].indexOf(x.m) >= 0).map((x) => x.m), ['createPlaylist', 'playFile']);
     });
 
     await t('the player\'s own metadata (newer firmware): logged, keys as names or numbers; none of them said so', async () => {
@@ -1515,6 +1569,33 @@ async function main() {
         assert.ok(tm.elapsed >= 58700, JSON.stringify(tm));
         assert.strictEqual(d.elapsed, 59900);
         await stopIdle();
+    });
+
+    await t('paused before the first tick of a play resuming past the head, then resumed: no head replay there; audio.m4a at the place (HKYYWJ)', async () => {
+        // car log: audio.head.m4a (~197 s) given to the player again at each resume, ytdec at 1789000, then ITEM_UNPLAYABLE.
+        // Also with the connection gone while paused (a held stop's release, or the car's E_NON_EXISTENT)
+        for (const gone of [false, true]) {
+        await headPlay(gone ? 'FFFFFFFFFH8' : 'FFFFFFFFFH7', 'hold');
+        d.cur.durationMs = 600000;
+        d.restart = { ms: 300000, paused: false };   // as a play with `at` past the 60 s head, before its first tick
+        c.send({ cmd: 'pause' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'paused');
+        if (gone) await d.audio.release();
+        c.clear();
+        c.send({ cmd: 'resume' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'playing' && x.buffering === true);
+        await sleep(100);
+        assert.ok(d.headWait, 'waiting for audio.m4a');
+        assert.strictEqual(called('playFile').length, 1, 'the head not given again');
+        assert.strictEqual(called('setTime').length, 0);
+        fs.writeFileSync(ctl, 'done');
+        await waitUntil(() => called('playFile').length === 2);
+        assert.strictEqual(path.basename(called('playFile').slice(-1)[0].a.path), 'audio.m4a');
+        tick(300);
+        await waitUntil(() => called('setTime').length === 1);
+        assert.deepStrictEqual(called('setTime').map((x) => x.a.newTimeElapsed), [300000], gone ? 'connection gone' : 'connection kept');
+        await stopIdle();
+        }
     });
 
     await t('head runs out, audio.m4a then, video behind: the new file\'s ticks before its waiter move nothing (QJZ9TX, 0.4.7)', async () => {
@@ -3284,7 +3365,7 @@ async function main() {
         await sleep(20);
         assert.strictEqual(called('connect').length, 0, 'not before the wait');
         await recovered(1);
-        assert.deepStrictEqual(calls.map((x) => x.m).filter((m) => m !== 'sendButtonEvent'), ['disconnect', 'connect', 'playFile', 'setTime']);
+        assert.deepStrictEqual(calls.map((x) => x.m).filter((m) => m !== 'sendButtonEvent'), ['disconnect', 'connect', 'createPlaylist', 'playFile', 'setTime']);
         assert.deepStrictEqual(called('setTime')[0].a, { newTimeElapsed: 5000 });
         assert.ok(!c.evs.some((x) => x.ev === 'error' || x.ev === 'state'), 'no error, no state change: ' + JSON.stringify(c.evs));
         assert.strictEqual(ours().length, 1);
@@ -3385,6 +3466,43 @@ async function main() {
         await idle();
     });
 
+    await t('7CHD6S: resumed after a STOP, the car dropped ours and holds our source on a connection of its own: that one goes, ours is made anew, then playFile', async () => {
+        // car log (0.5.7): disconnect E_NON_EXISTENT, connect E_ALREADY_EXISTS, playFile OK, then silence until the user played again
+        if (!fs.existsSync(path.join(cache, 'WP2AUDIO001'))) mkVideo('WP2AUDIO001');
+        c.clear();
+        c.send({ cmd: 'play', id: 'WP2AUDIO001', rect: '1280x720' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'playing');
+        subs.playerState('PLAYER_STATE_PLAY'); tick(20000);
+        subs.playerState('PLAYER_STATE_STOP');
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'paused');
+        const mine = ours().map((x) => x.mainConnectionID);
+        conns = conns.filter((x) => x.sourceID !== 1046).concat([{ mainConnectionID: 99, sourceID: 1046, sinkID: 1024, connectionState: 'CS_SUSPENDED' }]);
+        const seq = [], from = logs.length;
+        const undo = hook(d.audio.cc, async (m, a, real) => {
+            let r;
+            if (m === 'disconnect' && !conns.some((x) => x.mainConnectionID === a.mainConnectionID)) r = { amError: 'E_NON_EXISTENT' };
+            else if (m === 'connect' && ours().length) r = { mainConnectionID: ours()[0].mainConnectionID, amError: 'E_ALREADY_EXISTS' };
+            else r = await real();
+            seq.push(m + (a && a.mainConnectionID !== undefined ? ' ' + a.mainConnectionID : '') + ' ' + r.amError);
+            return r;
+        });
+        try {
+            calls.length = 0; c.clear();
+            c.send({ cmd: 'resume' });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'playing');
+            await waitUntil(() => called('playFile').length > 0);
+            assert.deepStrictEqual(seq.slice(0, 4), ['disconnect ' + mine[0] + ' E_NON_EXISTENT', 'connect E_ALREADY_EXISTS', 'disconnect 99 E_OK', 'connect E_OK'], seq.join('|'));
+            assert.ok(logs.slice(from).some((l) => /leftover connection 99 \(CS_SUSPENDED\) disconnect/.test(l)), logs.slice(from).join('|'));
+            assert.strictEqual(ours().length, 1, 'one connection of ours');
+            assert.notStrictEqual(ours()[0].mainConnectionID, 99, 'the car\'s one gone');
+            assert.ok(!c.evs.some((x) => x.ev === 'error'));
+            subs.playerState('PLAYER_STATE_PLAY');
+            tick(0); await waitUntil(() => called('setTime').length > 0);   // the first tick takes it back to the place
+            assert.deepStrictEqual(called('setTime')[0].a, { newTimeElapsed: 20000 });
+        } finally { undo(); }
+        await idle();
+    });
+
     const unplayable = () => subs.playbackErrorEvent({ event: 'ITEM_UNPLAYABLE' });
     const started = async (id) => {
         if (!fs.existsSync(path.join(cache, id))) mkVideo(id);
@@ -3403,7 +3521,7 @@ async function main() {
         await sleep(20);
         assert.strictEqual(called('connect').length, 0, 'not before the wait');
         await waitUntil(() => called('playFile').length === 1);
-        assert.deepStrictEqual(calls.map((x) => x.m).filter((m) => m !== 'sendButtonEvent'), ['disconnect', 'connect', 'playFile']);
+        assert.deepStrictEqual(calls.map((x) => x.m).filter((m) => m !== 'sendButtonEvent'), ['disconnect', 'connect', 'createPlaylist', 'playFile']);
         assert.strictEqual(path.basename(called('playFile')[0].a.path), 'audio.m4a');
         assert.ok(!c.evs.some((x) => x.ev === 'error'), JSON.stringify(c.evs));
         assert.strictEqual(ours().length, 1);
@@ -3901,6 +4019,12 @@ async function main() {
             const tls = byKey(await health(wx)).tls;
             assert.deepStrictEqual(tls, { ev: 'health', key: 'tls', ok: true, text: 'TLS to youtube.com works with the certificate date check skipped: wrong clock (2026-10-13)' });
             assert.deepStrictEqual(JSON.parse(fs.readFileSync(hctl + '.log', 'utf8')).argv, ['check', '--json', '--cache-dir', hcache, '--lease', lease, '--no-cert-time']);
+            // a yt-dlp update in use: the check loads that one too, and the row says so (every report showed the bundled
+            // 2026.10.26 while the fetches ran 2026.11.23)
+            const ux = hd();
+            ux.pyzArgs = () => ['--pyz', '/x/ytdlp/pyz/2026.11.23/ytdlp.pyz'];
+            assert.strictEqual(byKey(await health(ux)).ytdlp.text, 'yt-dlp 2026.10.26 (updated)');
+            assert.deepStrictEqual(JSON.parse(fs.readFileSync(hctl + '.log', 'utf8')).argv, ['check', '--json', '--cache-dir', hcache, '--lease', lease, '--pyz', '/x/ytdlp/pyz/2026.11.23/ytdlp.pyz']);
             fs.writeFileSync(hctl, 'expired');   // a clock ahead (expired certificates): no skip, the clock named
             assert.strictEqual(byKey(await health(hd())).tls.text, 'no TLS to youtube.com: wrong clock: 2030-01-01');
             fs.writeFileSync(hctl, 'ok');

@@ -167,8 +167,8 @@ mgu.run({
             ui.open('VIEW');
         }
         // the keyboard: the HMI's speller (MAIN's Search), or on iDrive 8 the kit's (recent searches as chips; typing
-        // only while parked, as the HMI's own speller does it)
-        const typingLocked = () => parked.moving();
+        // while driving only with the Typing while driving setting, else only while parked)
+        const typingLocked = () => parked.moving() && settings.get('typing_driving') !== true;
         function openSearch() {
             if (!ID8) { ui.open('MAIN'); return; }
             const ok = ctx.sheet(keyboardSheet({ title: 'Search', hint: 'Search videos', action: 'Search', chips: slots,
@@ -235,7 +235,11 @@ mgu.run({
             }
             nextAt = 0;
             if (model.id === id && model.active()) return;
-            model.play(id, rect(), settings.get('fill') !== false, it, { quality: settings.get('quality'), skip: sbSkip() });
+            model.play(id, rect(), settings.get('fill') !== false, it, { quality: settings.get('quality'), skip: sbSkip(), next: upcoming() });
+        }
+        // what plays next, for the cluster's and head-up display's list (the service lists them after the one playing)
+        function upcoming() {
+            return queue.slice(0, 5).map((r) => ({ id: r.id, title: String(r.title || ''), channel: String(r.channel || '') }));
         }
         // from render: ended with a next one -> 5 s to see what comes, then it plays (back to the list cancels)
         function autoNext() {
@@ -527,6 +531,19 @@ mgu.run({
             }
             return netV;
         }
+        // no internet as the uplink says it (none written: unknown, the service's own errors speak); back online,
+        // the page shown loads again
+        const netDown = () => { const n = net(); return !!n && !n.on && n.text !== 'No MGU Store internet'; };
+        const NET1 = 'No internet: connect the phone hotspot', NET2 = 'Turn on the phone\'s hotspot, then join it in the MGU Store: Settings, Wi-Fi';
+        let wasDown = false;
+        setInterval(() => {
+            try {
+                const down = netDown();
+                if (down !== wasDown) { log.info('internet: ' + (down ? 'offline (' + net().text + ')' : 'online')); dirty = true; }
+                if (wasDown && !down) openFeed();
+                wasDown = down;
+            } catch (e) { log.error('net', e); }
+        }, 2000);
         /* The internet's state, right-aligned at x, y (inside the page: BMW's own strip and clock stay free above it). */
         function drawNet(cv, x, y) {
             const n = net(), col = n.on ? '#2fd27a' : C.amber, tw = cv.textWidth(n.text, 20, LITB);
@@ -707,6 +724,7 @@ mgu.run({
             const c = model.chan;
             if (!model.connected) return say(cv, OFF, OFF2);
             if (!c) return say(cv, 'Pick a channel in Subscriptions');
+            if (!c.items.length && !c.loading && c.error && netDown()) return say(cv, NET1, NET2);
             if (!c.items.length) return say(cv, c.loading ? 'Loading ' + (c.title || 'the channel') + '...' : c.error === 'feed offline' ? 'The video service is not reachable - check the car\'s internet connection' : c.error || 'No videos on this channel', c.title || null);
             const hid = hidden.indexOf(c.title) >= 0;
             const tog = { id: '::hide', title: hid ? 'Show this channel' : 'Hide this channel', sub: hid ? 'Hidden from Home, Subscriptions, Search' : 'From Home, Subscriptions and Search',
@@ -876,6 +894,7 @@ mgu.run({
             if (a !== 'signed_in') return drawSignIn(cv);
             const chans = which === 'subs' && model.chans && model.chans.items.length;   // the channels show without the videos
             if ((!f || !f.items.length) && !chans) {
+                if (f && !f.loading && f.error && netDown()) return say(cv, NET1, NET2);
                 return say(cv, !f || f.loading ? 'Loading ' + NAMES[which] + '...' : f.error === 'feed offline' ? 'The video service is not reachable - check the car\'s internet connection'
                     : f.error ? NAMES[which] + ': ' + f.error : which === 'wl' ? 'Nothing in Watch later' : 'No videos here yet', which === 'wl' && f && !f.loading && !f.error ? 'Videos you save for later show here' : null);
             }
