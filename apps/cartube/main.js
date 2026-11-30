@@ -652,9 +652,9 @@ mgu.run({
             }
             if (cur) {
                 cv.strokeRoundRect(x - 2, y - 2, TW + 4, TH + 4, 14, 3, C.red);
-                const pw = cv.textWidth('NOW PLAYING', 16, { literal: true, font: 'bold', spacing: 1 }) + 20;
+                const pw = cv.textWidth('Now playing', 16, { literal: true, font: 'bold', spacing: 0.3 }) + 20;
                 cv.roundRect(x + 10, y + 10, pw, 28, 6, C.red);
-                cv.text('NOW PLAYING', x + 20, y + 30, 16, '#ffffff', { literal: true, font: 'bold', spacing: 1 });
+                cv.text('Now playing', x + 20, y + 30, 16, '#ffffff', { literal: true, font: 'bold', spacing: 0.3 });
             }
             const lines = wrap(cv, String(r.title || r.id));
             lines.forEach((l, k) => cv.text(l, x, y + TH + 32 + k * 30, 24, C.text, LITB));

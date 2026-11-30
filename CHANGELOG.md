@@ -12,6 +12,7 @@ RideTube's service 0.5.9 (JustAnotherPU), and two of pinguinooo's RideTube Plus 
 - **No internet**: a page that could not load says to connect the phone hotspot, and loads again once online.
 - A new look, as in every app: tabs and buttons in normal case ("Pause", "Full screen"), the chosen tab lit from below
   with a glowing line, buttons with smaller corners and thin edges, Play/Pause lit in the theme's colour.
+- A pressed button lights up with a ring spreading from it; the Now playing mark on a video's picture in normal case.
 
 ## 1.0.9 (app)
 
