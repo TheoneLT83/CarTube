@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.2 (service)
+
+RideTube's service 0.5.11 and 0.5.12 (JustAnotherPU):
+
+- When the car refuses CarTube's sound ("audio connect: E_NOT_POSSIBLE", the car still busy with the previous
+  sound), the service asks again after 1, 2, 3 and 4 seconds (10 seconds in all) before it shows the error. Other
+  audio errors still get one retry.
+- A phone call or a navigation prompt holding the sound at the moment a video's full audio finishes downloading no
+  longer makes the sound come back further on: it comes back where it stopped.
+
 ## 1.0.10 (app) and 1.2.1 (service)
 
 RideTube's service 0.5.9 (JustAnotherPU), and two of pinguinooo's RideTube Plus settings:
