@@ -581,9 +581,9 @@ def source_package_id8(spec, stage, pkg):
     # what would leave the app without its SDK on the car, caught here
     boot = open(os.path.join(out, 'src', 'boot.js'), encoding='utf-8').read()
     names = set(re.findall(r"require\('([^']+)'\)", boot))
-    extra = sorted(n for n in names if n not in ID8_SDK and n not in ('fs', 'path'))
+    extra = sorted(n for n in names if n not in ID8_SDK and n not in ('fs', 'path', 'module'))
     if extra or not set(ID8_SDK) <= names:
-        sys.exit('%s: kit/id8/boot.js may require only fs, path and %s by name (it names %s)'
+        sys.exit('%s: kit/id8/boot.js may require only fs, path, module and %s by name (it names %s)'
                  % (app_id, ', '.join(ID8_SDK), ', '.join(extra) or 'too few'))
     members = []
     for base, _, found in os.walk(out):
