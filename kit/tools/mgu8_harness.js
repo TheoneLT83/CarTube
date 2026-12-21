@@ -233,7 +233,17 @@ Module._load = function (req) {
 process.on('exit', (code) => { if (seen.exit === null && code) process.stdout.write(JSON.stringify({ exit: code, log: logs.slice(-8) }) + '\n'); });
 // as the app manager starts it: the package's main, in the app's data folder
 process.chdir(path.join(home, 'data'));
-require(path.join(source, pkg.main));
+if (sdk === 'own-context') {
+    // an entry point that runs the bundle in a context of its own: the bundle's global is not the one of the files it
+    // requires beside it (as the head unit's own entry point may run it)
+    const vm = require('vm');
+    const g = { require, process, console, Buffer, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate,
+        __mguFakeSdk: global.__mguFakeSdk };
+    g.global = g;
+    const js = path.join(source, 'javascript', JSON.parse(fs.readFileSync(path.join(path.dirname(path.join(source, pkg.main)), 'runnerConfig.json'), 'utf8')).JS_RELATIVE_PATH);
+    g.__dirname = path.dirname(js);
+    vm.runInNewContext(fs.readFileSync(js, 'utf8'), g, { filename: js });
+} else require(path.join(source, pkg.main));
 const long = ['left-home', 'hidden-event', 'manager-hides', 'stack-other-keys', 'stack-map', 'stack-only-left', 'stack-only'].indexOf(scenario) >= 0;
 setTimeout(() => {
     let file = '';

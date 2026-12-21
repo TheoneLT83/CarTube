@@ -38,7 +38,7 @@ const ID8 = SPEC.hmi === 'ID8';
 // iDrive 8: the app's entry module (kit/id8/boot.js, the one module the head unit links against its oap-sdk) starts the
 // SDK, registers the tile, opens the page and answers the app manager; the kit gets its OnlineApp and its events here
 // and does none of that itself.
-const HOST = ID8 ? global.__mguHost || null : null;
+const HOST = ID8 ? require('module').__mguHost || global.__mguHost || null : null;
 
 /* ---------------- paths ---------------- */
 // cwd of an OAP app is oap_<uid>/data; source is oap_<uid>/source

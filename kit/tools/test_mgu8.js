@@ -134,6 +134,14 @@ for (const k of ['event', 'hang', 'late-rhmi', 'member', 'no-last', 'refuse-open
     console.log('ok   sdk kit-broken: the page opens without the app\'s code and says "' + r.info.VIEW_INFO2 + '"');
 }
 
+{
+    // the head unit's entry point running the bundle in a context of its own: the app's code still gets the SDK
+    const r = run('visible-first', 'own-context');
+    sane(r, 'sdk own-context', { active: 1 });
+    assert.ok(line1('init mapped enabled', 'opened', 'started').test(r.info.VIEW_INFO1), 'line 1: ' + r.info.VIEW_INFO1);
+    console.log('ok   sdk own-context: the bundle in a context of its own hands the SDK to the app\'s code');
+}
+
 // ---- when the picture cannot come, the page says why
 {
     const r = run('no-renderer');

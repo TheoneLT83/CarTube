@@ -204,8 +204,11 @@ function open(uuid, tries) {
 /* The kit and the app's own code: plain files of the package, loaded with the SDK handed over. A failure is logged
  * and shown on the page; the tile and the page work without it. */
 function loadApp() {
-    global.__mguSdk = { OnlineApp, logging, someipBuilders };
-    global.__mguHost = api;
+    // Node's own module object, the same in every context of the process: the head unit's entry point may run this
+    // bundle in a context of its own, whose global the app's files beside it do not see
+    const shared = require('module');
+    shared.__mguSdk = global.__mguSdk = { OnlineApp, logging, someipBuilders };
+    shared.__mguHost = global.__mguHost = api;
     try {
         require(path.join(RUNTIME, 'main.js'));
         facts.kit = 'loaded';

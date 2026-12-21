@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.11 (app)
+
+- **iDrive 8**: CarTube opens again. Its page said "did not load ... the kit was loaded without the app's entry module":
+  the head unit can run the app's start-up file apart from the rest of its code, and the two now find each other.
+
 ## 1.0.10 (app) and 1.2.1 (service)
 
 RideTube's service 0.5.9 (JustAnotherPU), and two of pinguinooo's RideTube Plus settings:

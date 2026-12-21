@@ -4,5 +4,7 @@
 // (kit/id8/boot.js) against the oap-sdk of an app already on the car. The entry module hands those SDK modules to the
 // kit here. This file must not name the SDK in a require call: a package that does is not given one on iDrive 8, and
 // the deploy tool refuses a built package that still asks for it.
-if (!global.__mguSdk) throw new Error('iDrive 8: the kit was loaded without the app\'s entry module (kit/id8/boot.js)');
-module.exports = global.__mguSdk;
+// (on Node's own module object, which every context of the process shares; global, the same context's)
+const sdk = require('module').__mguSdk || global.__mguSdk;
+if (!sdk) throw new Error('iDrive 8: the kit was loaded without the app\'s entry module (kit/id8/boot.js)');
+module.exports = sdk;
