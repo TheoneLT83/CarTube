@@ -3,6 +3,7 @@
 
   ytfetch.py fetch <id> <dir> --cache-dir <d> [--height 720] [--avc1] [--node P] [--lease P] [--pyz P]
   ytfetch.py extract <id> <info.json> --cache-dir <d> [...]
+  ytfetch.py captions <id> <dir> --cache-dir <d> --subs <hl|-> [...]
   ytfetch.py serve --cache-dir <d> [...]
   ytfetch.py check [<id>] --cache-dir <d> [--avc1] [--uid N] [--node P] [--lease P] [--pyz P] [--json]
   ytfetch.py request --cache-dir <d> [--lease P]      (one request as JSON on stdin, see request_cmd)
@@ -15,6 +16,9 @@ audio_head {ms, bytes}: <dir>/audio.head.m4a is a complete MP4 of the audio's fi
 Video: VP9 (webm, profile 0) when there is one at the height step, else H.264; --avc1: H.264 only. A VP9 video.h264
 holds raw VP9 frames and index.bin says so (codec "VP9 " at offset 20; zero = H.264). A VP9 stream it cannot read is
 error "vp9: ..." (the daemon fetches again with --avc1).
+fetch --subs <hl|->: also <dir>/captions.json {lang, kind, cues: [[start_ms, end_ms, text]]} and the event captions
+{n, lang, kind} (never the text), in the background: playback never waits for it, no captions is no error.
+captions: only that, for a video already in <dir> without captions.json: a fresh extraction, no media, waited for.
 fetch --info <f>: the extraction extract wrote there (if fresh), not a new one: ~2.5 s less on the car.
 serve: loads yt-dlp (~1.2 s on the car), prints {"ev":"warm"}, then runs the one argv list read from stdin.
 check is the owner's self-test, run as root over ssh (it drops to the fetch uid itself). check --json: only its
@@ -108,7 +112,7 @@ def clock_wrong(e):
     return "Wrong head unit clock (" + time.strftime('%Y-%m-%d', time.gmtime()) + "): set the car's date and time"
 
 
-BOT_MSG = "YouTube is blocking this connection as a bot: try another network, such as the phone's hotspot"
+BOT_MSG = "YouTube is blocking this connection as a bot: try another network (Wi-Fi or another phone)"
 
 
 def bot_check(e):
@@ -382,6 +386,8 @@ class Source:
                     except Exception as r:  # noqa: BLE001 - the lookup needs the link too: tried again below
                         why += f'; lookup again: {r}'
             except (OSError, http.client.HTTPException) as x:
+                if clock_wrong(x):   # the head unit's clock, not the link: no retry fixes it, the caller says so
+                    raise
                 why = str(x) or type(x).__name__
             if self.window.gone:
                 raise OSError('ytd.js closed the position feed')
@@ -972,6 +978,131 @@ def fetch_cover(vid, ctx=None, timeout=5):
         print(f'cover: {e}', file=sys.stderr, flush=True)
         return None
     return data if 0 < len(data) <= COVER_MAX and data[:2] == b'\xff\xd8' else None
+
+
+CAPTIONS_MAX = 512 * 1024      # captions.json: what ytd.js's bounded reader takes
+CAPTIONS_READ_MAX = 4 << 20    # a json3 body (3.5 min of asr: 33 KB)
+
+
+def pick_captions(tracks, hl):
+    """The attempts for --subs hl, in order: [(track, tlang, lang, kind)]. hl's own tracks, manual before asr,
+    matched on the first subtag (es-419 is es, fil is not fi); then one translation to hl (YouTube answered every
+    tlang with 429 on 2026-12-17: one try only), then the source untranslated (the video's own language beats
+    nothing), both skipped when the source is in hl already. hl None (no two-letter app language): the source.
+    Source: the asr track, else the first."""
+    tracks = [t for t in tracks if isinstance(t, dict) and isinstance(t.get('baseUrl'), str)]
+
+    def kind(t):
+        return 'asr' if t.get('kind') == 'asr' else 'manual'
+
+    def lang(t):
+        return str(t.get('languageCode') or '')
+    mine = [t for t in tracks if hl and lang(t).split('-')[0].lower() == hl]
+    out = [(t, None, lang(t), kind(t)) for t in sorted(mine, key=lambda t: kind(t) == 'asr')]
+    src = next((t for t in tracks if kind(t) == 'asr'), tracks[0] if tracks else None)
+    if src is None or src in mine:   # (tlang=hl on an hl track: yt-dlp notes it returns damaged captions)
+        return out
+    return out + ([(src, hl, hl, 'tr')] if hl else []) + [(src, None, lang(src), kind(src))]
+
+
+def parse_json3(body):
+    """YouTube's json3 captions -> [[start_ms, end_ms, text]] by start: events without text and the rolling asr's
+    aAppend ones (a bare line break) dropped; whitespace collapsed, line breaks kept, 200 chars at most; a cue ends
+    where the next starts at the latest (asr lines overlap the next one)."""
+    try:
+        evs = json.loads(body)['events']
+        evs = evs if isinstance(evs, list) else []
+    except (ValueError, TypeError, KeyError):
+        return []
+    cues = []
+    for e in evs:
+        try:
+            if e.get('aAppend') or not e.get('segs'):
+                continue
+            text = ''.join(str(s.get('utf8') or '') for s in e['segs'])
+            text = '\n'.join(x for x in (' '.join(ln.split()) for ln in text.split('\n')) if x)[:200]
+            s = int(e.get('tStartMs') or 0)
+            if text:
+                cues.append([s, s + int(e.get('dDurationMs') or 0), text])
+        except (ValueError, TypeError, AttributeError):
+            continue  # one odd event, not the whole track
+    cues.sort(key=lambda c: c[0])
+    merged = []
+    for c in cues:   # two lines starting together (two speakers): one cue of both, or the clip below drops the first
+        if merged and merged[-1][0] == c[0]:
+            merged[-1][1] = max(merged[-1][1], c[1])
+            merged[-1][2] = (merged[-1][2] + '\n' + c[2])[:200]
+        else:
+            merged.append(c)
+    cues = merged
+    for c, n in zip(cues, cues[1:]):
+        c[1] = min(c[1], n[0])
+    return [c for c in cues if c[1] > c[0]]
+
+
+def fetch_captions(tracks, hl, ctx=None, timeout=8):
+    """The first of pick_captions' attempts that gives cues, as (lang, kind, cues); None when none does. stderr
+    gets the HTTP code or error class only: the URL holds the car's IP, the body the captions."""
+    for t, tlang, lang, kind in pick_captions(tracks, hl):
+        try:
+            u = urllib.parse.urlsplit(urllib.parse.urljoin('https://www.youtube.com', t['baseUrl']))
+            if u.scheme not in ('https', 'http'):   # urlopen opens file: too
+                raise ValueError(u.scheme)
+            # as yt-dlp asks: fmt set, xosf dropped (it adds position data to json3)
+            q = [kv for kv in urllib.parse.parse_qsl(u.query, keep_blank_values=True) if kv[0] not in ('fmt', 'xosf', 'tlang')]
+            q += [('fmt', 'json3')] + ([('tlang', tlang)] if tlang else [])
+            with urllib.request.urlopen(urllib.parse.urlunsplit(u._replace(query=urllib.parse.urlencode(q))),
+                                        timeout=timeout, context=ctx) as r:
+                body = r.read(CAPTIONS_READ_MAX + 1)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            if hasattr(e, 'close'):
+                e.close()  # an HTTPError holds its response open
+            print(f'captions {kind}: {getattr(e, "code", None) or type(e).__name__}', file=sys.stderr, flush=True)
+            continue
+        cues = parse_json3(body) if len(body) <= CAPTIONS_READ_MAX else []
+        if cues:
+            return lang, kind, cues
+        print(f'captions {kind}: no cues in {len(body)} bytes', file=sys.stderr, flush=True)
+    return None
+
+
+def write_captions(path, lang, kind, cues):
+    """captions.json (tmp + rename), UTF-8, CAPTIONS_MAX bytes at most: the last cues dropped to fit. -> cues kept"""
+    while True:
+        b = json.dumps({'lang': lang, 'kind': kind, 'cues': cues}, ensure_ascii=False,
+                       separators=(',', ':')).encode('utf-8', 'replace')   # (a lone surrogate from a \\u escape)
+        if len(b) <= CAPTIONS_MAX:
+            break
+        cues = cues[:len(cues) * CAPTIONS_MAX // len(b)]
+    tmp = f'{path}.{os.getpid()}.tmp'   # (a restart's fetch and a dying first one: never one tmp file for two writers)
+    with open(tmp, 'wb') as f:
+        f.write(b)
+    os.replace(tmp, path)
+    return len(cues)
+
+
+def start_captions(a, info):
+    """--subs: fetch_captions in a daemon thread (playback never waits for it) into <dir>/captions.json, then the
+    captions event {n, lang, kind}, never the text (events and stderr reach the logs). None, and no request, without
+    --subs or when the folder holds them already. A restart (--video-only) fetches them too: a seek out of the window
+    can kill the first fetch before its captions are in."""
+    path = os.path.join(a.dir, 'captions.json')
+    if not a.subs or os.path.exists(path):
+        return None
+    hl = a.subs.lower() if re.fullmatch(r'[A-Za-z]{2}', a.subs) else None   # '-': no two-letter app language
+    tracks = info.get('rt_captions')   # (an older info file has none)
+
+    def run():
+        try:
+            got = fetch_captions(tracks if isinstance(tracks, list) else [], hl, tls_ctx())
+            if got:
+                n = write_captions(path, *got)
+                emit(ev='captions', n=n, lang=got[0], kind=got[1])
+        except Exception as e:  # noqa: BLE001 - no subtitles is no failure, and no traceback on stderr
+            print(f'captions: {type(e).__name__}', file=sys.stderr, flush=True)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
 
 
 def flat_moov(ts, stsd, durs, sizes, chunks, offsets, udta=b''):
@@ -1607,9 +1738,30 @@ def load_ytdlp(pyz, cache_dir):
     return yt_dlp
 
 
+_caption_tracks = {}  # video id -> [{baseUrl, languageCode, kind}]: what no_captions took, for extract_once
+
+
+def caption_tracks(pr):
+    """A player response's caption tracks, kept small. Only one with streamingData (visionos): the webpage's own
+    tracks carry exp=xpe and answer 200 with 0 bytes without a PO token (measured 2026-12-17); xpv the same."""
+    out = []
+    if not pr.get('streamingData'):
+        return out
+    for t in pr['captions']['playerCaptionsTracklistRenderer'].get('captionTracks') or []:
+        u = t.get('baseUrl')
+        if not isinstance(u, str):
+            continue
+        exp = urllib.parse.parse_qs(urllib.parse.urlsplit(u).query).get('exp', [])
+        if any(x in e for e in exp for x in ('xpe', 'xpv')):
+            continue
+        out.append({'baseUrl': u, 'languageCode': str(t.get('languageCode') or ''), 'kind': str(t.get('kind') or '')})
+    return out
+
+
 def no_captions(yt_dlp):
     """Drop the player responses' captions before yt-dlp lists them: it builds a URL per auto-caption language x
-    format (~22k urlencode calls, ~30 s of the car's CPU on a long video) and we never use subtitles."""
+    format (~22k urlencode calls, ~30 s of the car's CPU on a long video). The few tracks themselves are kept aside
+    (_caption_tracks) for --subs: always, as a prefetch (extract) does not know whether the play will want them."""
     ie = getattr(getattr(getattr(yt_dlp.extractor, 'youtube', None), '_video', None), 'YoutubeIE', None)
     orig = getattr(ie, '_initial_extract', None)
     if orig is None or getattr(orig, '_no_captions', False):
@@ -1617,9 +1769,17 @@ def no_captions(yt_dlp):
 
     def initial_extract(self, *args, **kw):
         r = orig(self, *args, **kw)
+        vid = args[4] if len(args) > 4 else kw.get('video_id')
+        tracks = []
         for pr in (r[4] if isinstance(r, tuple) and len(r) > 4 and isinstance(r[4], list) else []):
             if isinstance(pr, dict):
+                try:
+                    tracks += caption_tracks(pr)
+                except (KeyError, TypeError, AttributeError, ValueError):
+                    pass  # a layout change: no subtitles, never a failed extraction
                 pr.pop('captions', None)
+        if isinstance(vid, str):
+            _caption_tracks[vid] = tracks  # (replaced, not added to: extract_once's fallback runs this again)
         return r
     initial_extract._no_captions = True
     ie._initial_extract = initial_extract
@@ -1674,6 +1834,12 @@ def extract(yt_dlp, a, url, hop=True):
     return info
 
 
+def with_captions(info):
+    """info with its caption tracks, so they travel with --info and stream-info.json (fetch then never runs the extractor)."""
+    info['rt_captions'] = _caption_tracks.pop(info.get('id'), [])
+    return info
+
+
 def extract_once(yt_dlp, a, url):
     """PLAYER_CLIENTS first, then yt-dlp's default clients; asked the bot check, each of BOT_CLIENTS."""
     first = None
@@ -1682,11 +1848,12 @@ def extract_once(yt_dlp, a, url):
         try:
             info = yt_dlp.YoutubeDL(p).extract_info(url, download=False, process=False)
             if usable(info, a.avc1):
-                return info
+                return with_captions(info)
         except Exception as e:  # noqa: BLE001 - fall back to the default clients
             first = e
+            print(f'lookup {",".join(PLAYER_CLIENTS)}: {bot_check(e) or type(e).__name__}', file=sys.stderr, flush=True)
     try:
-        return yt_dlp.YoutubeDL(ydl_params(a, None)).extract_info(url, download=False, process=False)
+        return with_captions(yt_dlp.YoutubeDL(ydl_params(a, None)).extract_info(url, download=False, process=False))
     except Exception as e:  # noqa: BLE001 - the bot check: other clients; anything else stands
         if not (BOT_RE.search(str(e)) or BOT_RE.search(str(first or ''))):
             raise
@@ -1696,7 +1863,7 @@ def extract_once(yt_dlp, a, url):
                 info = yt_dlp.YoutubeDL(p).extract_info(url, download=False, process=False)
                 if usable(info):
                     print(f'bot check: {c} answered', file=sys.stderr, flush=True)
-                    return info
+                    return with_captions(info)
             except Exception:  # noqa: BLE001 - the next client
                 pass
         raise
@@ -1747,6 +1914,28 @@ def extract_cmd(a):
         json.dump(yt_dlp.YoutubeDL.sanitize_info(info), f)
     os.replace(tmp, a.dir)
     emit(ev='info', id=a.id, title=info.get('title'), duration_s=info.get('duration'))
+    return 0
+
+
+def captions_cmd(a):
+    """captions <id> <dir> --subs HL|-: a cached or downloaded video with no captions.json (made before subtitles,
+    with them off, or an auto-download) gets them: a fresh extraction (caption URLs expire, an old info file's are
+    dead), then start_captions, waited for. Never any media. No usable track: no file, no event, still 0."""
+    if not ID_RE.match(a.id):
+        fail('bad id')
+    if not a.subs:
+        fail('captions needs --subs')
+    if os.path.exists(os.path.join(a.dir, 'captions.json')):
+        return 0   # (before any request)
+    install_dns(a.lease)
+    yt_dlp = load_ytdlp(a.pyz, a.cache_dir)
+    try:
+        info = extract(yt_dlp, a, 'https://www.youtube.com/watch?v=' + a.id)
+    except Exception as e:  # noqa: BLE001
+        fail(clock_wrong(e) or bot_check(e) or f'extract: {e}')
+    t = start_captions(a, info)
+    if t:
+        t.join()
     return 0
 
 
@@ -1875,8 +2064,8 @@ def plan_stream(a, yt_dlp, url, yv, info):
         except (ValueError, struct.error, TypeError, KeyError, IndexError) as e:
             lay = None
             print(f'index: {e}', file=sys.stderr, flush=True)
-        except OSError as e:   # the link, or the URL gone for good
-            fail(f'video: {e}')
+        except OSError as e:   # the link, or the URL gone for good, or the clock
+            fail(clock_wrong(e) or f'video: {e}')
         if lay is None or lay['end'] != src.size:
             why = 'no cues to stream it from' if webm else 'no fragment index (sidx) to stream it from'
     if why:
@@ -1908,7 +2097,7 @@ def plan_stream(a, yt_dlp, url, yv, info):
             'ram_why': ram_why}
 
 
-def fetch_stream(a, meta, plan, audio, done_a):
+def fetch_stream(a, meta, plan, audio, done_a, tsub=None):
     """The video from the fragment at --start-ms, through a PacedReader into the plan's folder, punched behind
     playback; the audio as before, into <dir> (none with --video-only)."""
     w, src, lay, vdir = plan['w'], plan['src'], plan['lay'], plan['dir']
@@ -1958,12 +2147,14 @@ def fetch_stream(a, meta, plan, audio, done_a):
         frames, nbytes, ms = demux(Prefixed(lay['init'], reader), vdir, meta['duration_s'], vprog, trim=trim,
                                    base=lay['base'])
     except Exception as e:  # noqa: BLE001 - a VP9 stream we cannot read: the daemon fetches again with --avc1
-        fail(f'vp9: {e}' if lay['webm'] and not isinstance(e, OSError) else f'video: {e}')
+        fail(clock_wrong(e) or (f'vp9: {e}' if lay['webm'] and not isinstance(e, OSError) else f'video: {e}'))
     emit(ev='video', ms=ms, frames=frames, bytes=nbytes, dl=reader.bytes, waited=round(w.waited), pct=100)
     if ta is not None:
         ta.join()
         if not done_a:
             fail('audio: unfinished')
+    if tsub:
+        tsub.join(timeout=2)   # the captions: 2 s more at most (playback never waited for them)
     emit(ev='done')
     return 0
 
@@ -1992,8 +2183,10 @@ def fetch(a):
         info = info or extract(yt_dlp, a, url)
     except Exception as e:  # noqa: BLE001 - any yt-dlp failure is reported to the daemon
         fail(clock_wrong(e) or bot_check(e) or f'extract: {e}')
-    plan = plan_stream(a, yt_dlp, url, yv, info) if a.stream else None
-    if a.video_only and not plan:
+    why = unplayable(info, a.avc1)
+    # (DKSGFF) no stream plan for a video that can't be played: a live one made it spill first ("cannot pickle 'generator'")
+    plan = plan_stream(a, yt_dlp, url, yv, info) if a.stream and not why else None
+    if a.video_only and not plan and not why:
         fail('video: cannot stream it again from there')   # (a restart: ytd.js plays on without the picture)
     if plan and looked_up:
         # this lookup, for a fetch that starts again at another point (a seek, a dropped link): --info, no 2.5 s lookup
@@ -2009,7 +2202,6 @@ def fetch(a):
         json.dump(meta, f)
     os.replace(os.path.join(a.dir, 'meta.json.tmp'), os.path.join(a.dir, 'meta.json'))
     emit(ev='meta', title=meta['title'], duration_s=meta['duration_s'], chapters=meta['chapters'])
-    why = unplayable(info, a.avc1)
     if why:
         fail(why)
     # the tags the car's player shows (title, channel, the thumbnail as cover): the cover fetched alongside, so
@@ -2022,6 +2214,7 @@ def fetch(a):
     tc = threading.Thread(target=cover, daemon=True)
     if not a.video_only:
         tc.start()
+    tsub = start_captions(a, info)
 
     def udta():
         return tags_udta(meta['title'], meta['channel'], art['cover'])
@@ -2057,10 +2250,10 @@ def fetch(a):
             done_a['ok'] = True
             emit(ev='audio_ready', bytes=n)
         except BaseException as e:  # noqa: BLE001
-            fail(f'audio: {ya.params["logger"].last or e}')
+            fail(clock_wrong(e) or f'audio: {ya.params["logger"].last or e}')
 
     if plan:
-        return fetch_stream(a, meta, plan, audio, done_a)
+        return fetch_stream(a, meta, plan, audio, done_a, tsub)
 
     rfd, wfd = os.pipe()
     sys.stdout = io.TextIOWrapper(os.fdopen(wfd, 'wb'))  # yt-dlp writes outtmpl '-' to sys.stdout.buffer
@@ -2069,7 +2262,7 @@ def fetch(a):
         try:
             yv.process_ie_result(copy.deepcopy(info), download=True)
         except BaseException as e:  # noqa: BLE001
-            fail(f'video: {yv.params["logger"].last or e}')
+            fail(clock_wrong(e) or f'video: {yv.params["logger"].last or e}')
         sys.stdout.buffer.close()
 
     ta = threading.Thread(target=audio, daemon=True)
@@ -2094,12 +2287,14 @@ def fetch(a):
             frames, nbytes, ms = (demux_webm if webm else demux_video)(f, a.dir, meta['duration_s'], vprog)
     except Exception as e:  # noqa: BLE001
         # a VP9 stream we cannot read: the daemon fetches again with --avc1 (a network error is not that)
-        fail(f'vp9: {e}' if webm and not isinstance(e, OSError) else f'video: {yv.params["logger"].last or e}')
+        fail(clock_wrong(e) or (f'vp9: {e}' if webm and not isinstance(e, OSError) else f'video: {yv.params["logger"].last or e}'))
     emit(ev='video', ms=ms, frames=frames, bytes=nbytes, pct=100)
     tv.join()
     ta.join()
     if not done_a:
         fail('audio: unfinished')
+    if tsub:
+        tsub.join(timeout=2)
     emit(ev='done')
     sys.stdout = _out
     return 0
@@ -2515,7 +2710,7 @@ def validate(index_path, h264_path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('cmd', choices=('fetch', 'extract', 'serve', 'check', 'request', 'update'))
+    ap.add_argument('cmd', choices=('fetch', 'extract', 'captions', 'serve', 'check', 'request', 'update'))
     ap.add_argument('id', nargs='?')
     ap.add_argument('dir', nargs='?')
     ap.add_argument('--cache-dir', required=True)
@@ -2535,6 +2730,7 @@ def main(argv=None):
     ap.add_argument('--budget', type=int, default=0, help='bytes of RAM the stream may plan for (0: the tmpfs free)')
     ap.add_argument('--start-ms', type=int, default=0, help='--stream: from the fragment holding this point')
     ap.add_argument('--video-only', action='store_true', help='--stream: the audio is there already (a restart)')
+    ap.add_argument('--subs', metavar='HL|-', help="fetch, captions: the captions in the app's language HL (-: none) into captions.json")
     a = ap.parse_args(argv)
     if (a.start_ms or a.video_only or a.video_dir) and not a.stream:
         fail('--start-ms, --video-only and --video-dir go with --stream')
@@ -2546,7 +2742,7 @@ def main(argv=None):
         install_proxy(proxy_env())
         os.environ.pop('RT_PROXY', None)  # yt-dlp starts node with this env: the password stays here
         os.environ.pop('RT_PROXY_ERROR', None)
-    if PROXY and 'error' in PROXY and a.cmd in ('fetch', 'extract', 'serve', 'update'):
+    if PROXY and 'error' in PROXY and a.cmd in ('fetch', 'extract', 'captions', 'serve', 'update'):
         fail(PROXY['error'])  # yt-dlp gets no proxy then, and an IP-literal URL would pass the name guard
     if a.cmd == 'request':
         install_dns(a.lease)
@@ -2563,11 +2759,13 @@ def main(argv=None):
             job = json.loads(sys.stdin.readline())
         except ValueError:
             return 0  # the daemon closed us unused
-        if not isinstance(job, list) or not job or job[0] not in ('fetch', 'extract'):
+        if not isinstance(job, list) or not job or job[0] not in ('fetch', 'extract', 'captions'):
             fail('bad job')
         return main([str(x) for x in job])
     if not a.id or not a.dir:
-        fail('usage: fetch|extract <id> <dir|info.json> --cache-dir <d>')
+        fail('usage: fetch|extract|captions <id> <dir|info.json> --cache-dir <d>')
+    if a.cmd == 'captions':
+        return captions_cmd(a)
     return extract_cmd(a) if a.cmd == 'extract' else fetch(a)
 
 

@@ -30,13 +30,13 @@ const MEDIA_FILES = ['audio.m4a', 'index.bin', 'video.h264'];
 const VIDEO_DIR_MODE = 0o711;
 // thumb.rgba length -> [w, h]: 160x90 in caches from older proxies, 320x180 since 0.1.6
 const THUMB_SIZES = { 57600: [160, 90], 230400: [320, 180] };
-const VERSION = '1.2.2';   // component.json's (test_ytd.js checks): sent with a log report
+const VERSION = '1.3.0';   // component.json's (test_ytd.js checks): sent with a log report
 // the day this build was released (UTC), bumped with VERSION at each release (tools/release.py refuses one in the
 // future). A head unit clock before it is provably wrong: only then does TLS skip the certificate dates (certTime)
 const BUILT = '2026-12-04';
 // what `hello` says this build answers for real. The frozen names: health, related, hist (feed hist|liked), ytdlp,
 // remote, proxy, stream, download (library, download, remove, auto_download). A package adds its name here (through the integrator) once its command works
-const CAPS = ['related', 'hist', 'health', 'remote', 'ytdlp', 'download', 'proxy', 'loop'];
+const CAPS = ['related', 'hist', 'health', 'remote', 'ytdlp', 'download', 'proxy', 'loop', 'subs', 'subs_toggle'];
 const LANG_RE = /^[a-z]{2}$/, REGION_RE = /^[A-Z]{2}$/;   // hello's lang ("ru") and region ("RU")
 // the log relay (send_logs posts <REPORT_URL>/v1/report): none for CarTube, so no log leaves the car (send_logs answers
 // logs_error closed). MGU_YT_REPORT_URL or opts.reportUrl set one (tests)
@@ -124,6 +124,7 @@ function defaults() {
         streamJumpMs: 30000,
         restreamMs: 10000,   // a catch-up restart at most this often
         ramBudget: 256 << 20, // bytes of RAM a stream may plan for (the unit's tmpfs is 256 MB)
+        botHoldMs: 600000,   // YouTube refused this connection as a bot: no lookup ahead of a play for this long
         watchdogMs: 5000,
         tickMs: 5000,
         availWaitMs: 5000,
@@ -149,6 +150,7 @@ const isMembers = (t) => /BADGE_STYLE_TYPE_MEMBERS|"Members (only|first)"/i.test
 const LIVE_VALUES = ['LIVE', 'UPCOMING', 'THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE', 'BADGE_STYLE_TYPE_LIVE_NOW'];
 const isLive = (marks, duration) => duration === null && marks.some((x) => LIVE_VALUES.indexOf(x) >= 0);
 // \bage\b: "confirm your age", "age-restricted"; never yt-dlp's "Unable to download API page / webpage" (the network)
+const BOT_RE = /blocking this connection/;   // ytfetch.py BOT_MSG
 const PERMANENT_RE = /unavailable|private|removed|terminated|copyright|members|\bage\b|not available in your country|can't be played|can't play|head unit clock|blocking this connection/i;   // the last: ytfetch.py BOT_MSG, no retry nor yt-dlp update
 // a fetch that failed for the network (the car offline), not for the video
 const NET_RE = /internet uid|name resolution|resolve|getaddrinfo|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|ECONNRESET|ETIMEDOUT|timed out|unreachable|No route to host|Connection refused|urlopen error|offline/i;
@@ -1456,6 +1458,7 @@ function Daemon(o) {
     const codec = readJson(path.join(this.opts.stateDir, 'codec.json'));
     this.avc1Only = !!this.opts.h264Only || !!(codec && codec.avc1 === true);
     this.codecRetry = null; // the video last fetched again as H.264 after ytdec's exit 4 (once a video)
+    this.framesOf = null;   // the last video ytdec decoded frames of (its exit 4 then is no codec verdict)
     this.videoOn = true;
     this.paused = false;
     this.elapsed = 0;
@@ -1479,6 +1482,11 @@ function Daemon(o) {
     this.replaying = null; // {gen} of the replayAt under way (onTime drops the restarting file's times)
     this.settle = null;    // {ms, until}: after the switch, ignore the player's stale times below ms
     this.lastTickAt = 0;
+    this.pictureHeld = false; // no player time for tickGapMaxMs: ytdec paused at the clock until the next one (holdPicture)
+    this.botUntil = 0;     // no prefetch before then (botHoldMs)
+    this.netSeen = undefined;   // the connection at the last look (netTick)
+    this.botNet = null;         // the connection YouTube refused last
+    this.botBackAt = 0;         // that same one gone and back: not asked again before then
     this.thumbQ = [Promise.resolve(), Promise.resolve(), Promise.resolve()];
     this.thumbN = 0;
     this.timers = [];
@@ -1636,6 +1644,65 @@ Daemon.prototype.sendExtras = function () {
     const c = this.cur;
     if (c) this.emit({ ev: 'extras', id: c.id, chapters: c.chapters || [], segments: (c.segs || []).map((x) => [x.s, x.e, x.cat]) });
 };
+// ---- captions (the play's `subs`): ytfetch.py's captions.json in the video's folder, sent as their own 'captions' event
+// (not in extras), again on status. The fetch uid writes it: read as meta.json is (no symlink, a regular file, 512 KiB at
+// most), malformed cues dropped. Only counts are logged, never the text (Send logs carries the log)
+const CAPTIONS_MAX = 512 << 10, SUBS_RE = /^([a-z]{2}|-)$/, CAPTION_KINDS = ['manual', 'asr', 'tr'];
+Daemon.prototype.loadCaptions = function (id) {
+    const c = this.cur;
+    if (!c || c.id !== id || !c.subs) return;   // subtitles off: nothing read, nothing sent
+    const b = readFetchFile(path.join(c.dir, 'captions.json'), (n) => n <= CAPTIONS_MAX);
+    let j = null;
+    try { j = b && JSON.parse(b.toString('utf8')); } catch (e) { /* never e.message: it quotes the file */ }
+    const cues = j && Array.isArray(j.cues) ? j.cues.filter((q) => Array.isArray(q) && q.length === 3 && typeof q[0] === 'number' && isFinite(q[0]) &&
+        typeof q[1] === 'number' && isFinite(q[1]) && typeof q[2] === 'string') : [];
+    if (!cues.length) return;
+    c.captions = { lang: /^[a-z]{2,3}(-[A-Za-z0-9]{1,8})?$/.test(j.lang) ? j.lang : '', kind: CAPTION_KINDS.indexOf(j.kind) >= 0 ? j.kind : '', cues: cues };
+    this.log('captions: ' + cues.length + ' cues ' + (c.captions.kind || '-') + ' ' + (c.captions.lang || '-'));
+    this.sendCaptions();
+};
+// a cached or downloaded play with subs and no captions.json (made before subtitles, with them off, an auto-download):
+// ytfetch.py captions extracts it again (caption URLs expire) and writes only that file. One at a time, killed by stop
+// (so by every play); its line loads them only for that play. Logged: the exit code, never its output
+Daemon.prototype.fetchCaptions = function (id) {
+    const c = this.cur;
+    if (!c || c.id !== id || !c.subs || fs.existsSync(path.join(c.dir, 'captions.json'))) return;
+    this.killCaptions();
+    let child;
+    try { child = this.spawnJob(['captions', '--cache-dir', this.ytc(), '--subs', c.subs].concat(this.pyzArgs(), ['--', id, c.dir])); } catch (e) { this.log('captions job: ' + id + ' ' + e.message); return; }
+    this.keepWarm();   // it took the spare
+    const j = this.captioning = { id: id, child: child };
+    readline.createInterface({ input: child.stdout }).on('line', (l) => {
+        if (this.captioning === j && this.cur === c && /"ev": ?"captions"/.test(l)) this.loadCaptions(id);
+    });
+    child.stderr.resume();
+    child.on('error', (e) => this.log('captions job: ' + id + ' ' + e.message));
+    child.on('close', (code, sig) => {
+        if (this.captioning === j) this.captioning = null;
+        this.log('captions job: ' + id + ' exit ' + (sig || code));
+    });
+};
+// `subs` {on: true} (cap subs_toggle): Subtitles switched on in the player while a video plays that started without them:
+// its captions.json if there, else the captions job (as a cached play's). Already on: the captions again. Off: the app
+// only stops drawing them
+// the captions' language asked for: a language ("de"), true for hello's ("-", the video's own, without one), else none
+Daemon.prototype.subsLang = function (v) { return v === true ? this.hl || '-' : SUBS_RE.test(v) ? v : null; };
+Daemon.prototype.subsToggle = function (on, lang) {
+    const c = this.cur;
+    if (!on || !c) return;
+    if (c.subs) { this.sendCaptions(); return; }
+    c.subs = this.subsLang(lang) || this.hl || '-';
+    this.log('subs on');
+    this.loadCaptions(c.id);
+    this.fetchCaptions(c.id);
+};
+Daemon.prototype.killCaptions = function () {
+    if (this.captioning) { try { this.captioning.child.kill('SIGKILL'); } catch (e) { /* gone */ } this.captioning = null; }
+};
+Daemon.prototype.sendCaptions = function () {
+    const c = this.cur;
+    if (c && c.captions) this.emit({ ev: 'captions', id: c.id, lang: c.captions.lang, kind: c.captions.kind, cues: c.captions.cues });
+};
 Daemon.prototype.loadSegments = async function (c) {
     // root's own folder: a sb.json in the video's folder (0.3.x) is the fetch uid's to plant a symlink in, never read
     const sb = path.join(this.opts.cacheDir, SB_DIR), f = path.join(sb, c.id + '.json');
@@ -1792,10 +1859,44 @@ Daemon.prototype.infoFile = function (id) { return path.join(this.opts.cacheDir,
 Daemon.prototype.freshInfo = function (id) {
     try { return Date.now() - fs.statSync(this.infoFile(id)).mtime.getTime() < this.opts.infoMaxMs; } catch (e) { return false; }
 };
+// YouTube refused this connection as a bot (ytfetch.py BOT_MSG): only what the user plays is asked for a while, no
+// lookup ahead and no download (each queued one would be refused in turn)
+Daemon.prototype.botRefused = function (msg) {
+    if (!BOT_RE.test(msg)) return;
+    if (Date.now() >= this.botUntil) this.log('prefetch and downloads: off for ' + this.opts.botHoldMs / 60000 + ' min, YouTube refuses this connection (' + this.netKind() + ')');
+    this.botUntil = Date.now() + this.opts.botHoldMs;
+    this.netSeen = this.botNet = this.netId();   // (netSeen: the next look compares with the refused one) shortcut: a refusal landing after the car changed connection holds the new one too, until a video plays
+};
+// the kind of connection, for the log: never an address
+Daemon.prototype.netKind = function () {
+    const l = readJson(this.opts.leaseFile), s = this.proxySetting();
+    return (!l ? 'no uplink' : !/^wlan/.test(String(l.interface)) ? 'not Wi-Fi' : /^172\.20\.10\./.test(String(l.ip)) ? 'an iPhone hotspot' : 'Wi-Fi') + (s ? ', the Store\'s proxy' : '');
+};
+// The refusal is the connection's: on another one (the lease's interface, address or router, a lease gone and back, the
+// proxy setting; a renewal is none) the hold ends, the downloads go on and the app is told (it plays a refused video again).
+// Gone and back with the same address may be another phone (every iPhone gives the same ones) or a weak link: once per botHoldMs.
+// shortcut: a lease gone and back between two looks (tickMs) with the same address is not seen; Try again still works.
+Daemon.prototype.netId = function () {
+    const l = readJson(this.opts.leaseFile);
+    this.proxySetting();   // (proxyKey as the Store has it now)
+    return l ? JSON.stringify([l.interface, l.ip, l.router, this.proxyKey]) : '';
+};
+Daemon.prototype.netTick = function () {
+    const id = this.netId(), was = this.netSeen;
+    this.netSeen = id;
+    if (was === undefined || !id || id === was || Date.now() >= this.botUntil) return;
+    if (id === this.botNet) {
+        if (Date.now() < this.botBackAt) return;
+        this.botBackAt = Date.now() + this.opts.botHoldMs;
+    }
+    this.botUntil = 0;
+    this.log('network: another connection (' + this.netKind() + '), YouTube is asked again');
+    this.emit({ ev: 'net_changed' });   // (the app's play first; downloadTick starts the downloads)
+};
 Daemon.prototype.prefetch = function (id) {
     if (!ID_RE.test(String(id)) || !this.opts.spare) return undefined;
     if (this.extracting) { if (this.extracting.id !== id) this.nextPrefetch = id; return undefined; }
-    if (isPlayable(path.join(this.opts.cacheDir, id)) || this.preparing === id || this.freshInfo(id)) return undefined;
+    if (isPlayable(path.join(this.opts.cacheDir, id)) || this.preparing === id || this.freshInfo(id) || Date.now() < this.botUntil) return undefined;
     // info/ and its stale files: the fetcher makes and prunes them (extract), root never writes below ytdlp/
     const child = this.spawnJob(['extract', '--cache-dir', this.ytc()].concat(this.pyzArgs(), ['--', id, this.infoFile(id)]));
     this.keepWarm(); // the play after this lookup finds a spare, not a cold start (the 5 s poll was too late)
@@ -1807,7 +1908,13 @@ Daemon.prototype.prefetch = function (id) {
         if (n) this.prefetch(n);
     });
     child.on('error', (e) => this.log('prefetch: ' + e.message));
-    child.stdout.resume();
+    readline.createInterface({ input: child.stdout }).on('line', (l) => this.guard(() => {
+        let m;
+        try { m = JSON.parse(l); } catch (e) { return; }
+        if (!m || m.ev !== 'error') return;
+        this.log('prefetch ' + id + ': ' + m.msg);
+        this.botRefused(m.msg);
+    }));
     readline.createInterface({ input: child.stderr }).on('line', (l) => this.log('ytfetch (prefetch): ' + l));
     return undefined;
 };
@@ -1894,12 +2001,13 @@ Daemon.prototype.start = async function () {
     this.rc.cleanup();   // a phone remote rule an earlier run left (a crash): removed; nothing listens until it is turned on
     // the uplink learns our fetch uid at start (its 5 s rescan), before anyone signs in
     if (this.childFetch && this.fetchUid === null) { try { this.fetchUid = pickFetchUid(this.opts); } catch (e) { this.log('internet uid: ' + e.message); } }
-    this.timers.push(setInterval(() => this.guard(() => this.watchdog()), 1000));
+    this.timers.push(setInterval(() => this.guard(() => { this.holdPicture(); this.watchdog(); }), 1000));
     this.timers.push(setInterval(() => this.guard(() => this.keepWarm()), this.opts.tickMs));
     this.timers.push(setInterval(() => this.guard(() => this.lockSocket()), this.opts.tickMs));   // a reinstall can change the app's uid
     this.ytdlpNext = Date.now() + this.opts.ytdlpFirstMs;
     this.timers.push(setInterval(() => this.guard(() => this.ytdlpTick()), this.opts.tickMs));
     this.timers.push(setInterval(() => this.guard(() => this.downloadTick()), this.opts.tickMs));
+    this.timers.push(setInterval(() => this.guard(() => this.netTick()), this.opts.tickMs));
     this.keepWarm();
     this.prune();
     // The SOME/IP services may come up after us at boot: retry until the leftover check ran (logged when the reason changes)
@@ -2096,17 +2204,18 @@ Daemon.prototype.onLine = function (line) {
     switch (m.cmd) {
     case 'prefetch': return this.prefetch(m.id);
     case 'positions': return this.sendPositions();
-    case 'status': this.sendState(); if (this.total) this.emit({ ev: 'time', elapsed: this.elapsed, total: this.total }); return undefined;
+    case 'status': this.sendState(); if (this.total) this.emit({ ev: 'time', elapsed: this.elapsed, total: this.total }); this.sendCaptions(); return undefined;   // (a restarted app: the playing video's captions too)
     case 'ytdlp': return typeof m.auto === 'boolean' ? this.setYtdlpAuto(m.auto) : this.sendYtdlp();
     case 'search': return this.search(m.q);
     case 'thumb': return this.thumb(m.id);
-    case 'play': return this.play(m.id, m.rect, !!m.fill, m.at, m.quality, m.skip, undefined, m.noUpscale === true);
+    case 'play': return this.play(m.id, m.rect, !!m.fill, m.at, m.quality, m.skip, undefined, m.noUpscale === true, this.subsLang(m.subs));
     case 'pause': return this.pause();
     case 'resume': return this.resume();
     case 'seek': return this.seek(m.ms);
     case 'stop': return this.stop('idle');
     case 'video': return this.setVideo(!!m.on);
     case 'fill': return this.setFill(!!m.on);
+    case 'subs': return this.subsToggle(m.on === true, m.lang);
     case 'loop': this.loop = !!m.on; this.log('loop ' + (this.loop ? 'on' : 'off')); return undefined;
     case 'quality': return this.requality(m.quality);
     case 'auth': return this.account.start();
@@ -2124,7 +2233,7 @@ Daemon.prototype.onLine = function (line) {
     case 'remote': return this.remote(m.on, m.lang);   // 0.4.1
     case 'proxy': return this.proxy(m.mode);
     case 'library': return this.sendLibrary();   // 0.5.0
-    case 'download': return this.download(m.id, m.meta, m.quality);
+    case 'download': return this.download(m.id, m.meta, m.quality, this.subsLang(m.subs));
     case 'remove': return this.remove(m.id);
     case 'auto_download': return this.setAutoMax(m.max);
     default: return this.emit({ ev: 'error', msg: 'unknown cmd ' + m.cmd });
@@ -2220,7 +2329,7 @@ Daemon.prototype.isBuffering = function () {
 Daemon.prototype.checkBuffering = function () {
     if (this.isBuffering() !== this.buffering) this.sendState();
     if (this.videoBehind && this.child && this.state === 'playing' && !this.paused && !this.headWait && !this.replayingNow()) { // ytdecSeek
-        const at = Math.round(this.elapsed + (Date.now() - this.lastTickAt));
+        const at = Math.round(this.clockNow());
         if (at + 1000 < this.fetchedMs) {
             this.log('video: ' + this.fetchedMs + ' fetched, past the seek: ytdec again at ' + at);
             this.killYtdec();
@@ -2295,14 +2404,14 @@ Daemon.prototype.downloadTick = function () {
     this.pumpDownload();
     if (this.client && JSON.stringify(this.libraryItems()) !== this.libSig) this.sendLibrary();
 };
-Daemon.prototype.download = function (id, meta, quality) {
+Daemon.prototype.download = function (id, meta, quality, subs) {
     if (!isVid(id)) return this.emit({ ev: 'error', msg: 'bad id' });
     const m = meta && typeof meta === 'object' ? meta : {}, was = this.savedMeta(id) || {}, f = readMeta(path.join(this.opts.cacheDir, id), id);
     const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
     try {   // asked by hand: no longer an auto one, nor a failed one
         this.writeSaved(id, { title: (f.title !== id && f.title) || str(m.title, 300) || was.title || id, channel: f.channel || str(m.channel, 200) || was.channel || '',
             duration_s: f.duration_s || (Number(m.duration_s) > 0 ? Math.round(Number(m.duration_s)) : null) || was.duration_s || null,
-            height: qualityHeight(quality, readJson(this.opts.leaseFile)), at: Date.now() });
+            height: qualityHeight(quality, readJson(this.opts.leaseFile)), at: Date.now(), subs: subs || undefined });
     } catch (e) { this.log('download ' + id + ': ' + e.message); return this.sendLibrary(); }
     (this.dlFails || (this.dlFails = {}))[id] = 0;
     this.log('download asked: ' + id);
@@ -2333,7 +2442,7 @@ Daemon.prototype.pumpDownload = function () {
     // (dlStopping: its close handler pumps once the fetcher is gone, never an rm -rf under it)
     // offline (no lease) none starts: every one would fail for the network; after a network failure, a minute's wait
     const lease = readJson(this.opts.leaseFile);
-    if (!lease || Date.now() < (this.dlNetAt || 0)) return undefined;
+    if (!lease || Date.now() < Math.max(this.dlNetAt || 0, this.botUntil)) return undefined;
     const wifi = /^wlan/.test(String(lease.interface));   // the auto ones on Wi-Fi only, as autoTick picks them
     const fails = this.dlFails || (this.dlFails = {}), cache = this.opts.cacheDir;
     const next = this.saved().reverse().find((m) => !m.failed && (wifi || !m.auto) && (fails[m.id] || 0) < this.opts.dlTries && !isReady(path.join(cache, m.id)));
@@ -2360,7 +2469,8 @@ Daemon.prototype.pumpDownload = function () {
         mkdirp(dir);
         fs.chmodSync(dir, VIDEO_DIR_MODE);
         this.chownFetch(dir);
-        child = this.spawnJob(['fetch', '--cache-dir', this.ytc(), '--height', String(next.height || 720)].concat(this.avc1Only ? ['--avc1'] : [], this.pyzArgs(), ['--', id, dir]));
+        const subs = SUBS_RE.test(next.subs) ? ['--subs', next.subs] : [];   // (the language the app had when it asked)
+        child = this.spawnJob(['fetch', '--cache-dir', this.ytc(), '--height', String(next.height || 720)].concat(this.avc1Only ? ['--avc1'] : [], subs, this.pyzArgs(), ['--', id, dir]));
     } catch (e) {
         return failed(e);
     }
@@ -2376,7 +2486,7 @@ Daemon.prototype.pumpDownload = function () {
         } else if (e.ev === 'video' && Number(e.pct) >= 0 && this.dl === d) {
             d.pct = Math.min(99, Math.round(Number(e.pct)));
             if (d.pct - sentPct >= 5) { sentPct = d.pct; this.sendLibrary(); }
-        }
+        } else if (e.ev === 'captions') this.loadCaptions(id);   // (only if that video is the one playing: never while a download runs)
     }));
     readline.createInterface({ input: child.stderr }).on('line', (l) => this.log('ytfetch (download): ' + l));
     child.on('error', (e) => { err = err || e.message; });
@@ -2384,6 +2494,7 @@ Daemon.prototype.pumpDownload = function () {
         if (this.dl === d) this.dl = null;
         const saved = this.isSaved(id), m = this.savedMeta(id) || {};
         if (isReady(dir)) {
+            this.botUntil = 0;
             this.log('download ' + id + ': done');
             const f = readMeta(dir, id);
             if (saved) { try { this.writeSaved(id, Object.assign(m, { title: f.title !== id ? f.title : m.title, channel: f.channel || m.channel, duration_s: f.duration_s || m.duration_s })); } catch (e) { this.log('download ' + id + ': ' + e.message); } }
@@ -2391,6 +2502,9 @@ Daemon.prototype.pumpDownload = function () {
         } else if (!d.stopped && saved && NET_RE.test(err || '')) {   // the network, not the video: not counted
             this.dlNetAt = Date.now() + this.opts.dlNetWaitMs;
             this.log('download ' + id + ': ' + err + ' - the network, again in ' + Math.round(this.opts.dlNetWaitMs / 1000) + ' s');
+        } else if (!d.stopped && saved && BOT_RE.test(err || '')) {   // the connection, not the video: not counted, kept in the queue
+            this.log('download ' + id + ': ' + err + ' - waiting');
+            this.botRefused(err);
         } else if (!d.stopped && saved) {
             fails[id] = (fails[id] || 0) + 1;
             const why = err || (sig ? 'killed ' + sig : 'exit ' + code), last = PERMANENT_RE.test(why) || fails[id] >= this.opts.dlTries;
@@ -2646,7 +2760,7 @@ Daemon.prototype.pruneThumbs = function (tdir) {
 // (--no-upscale); an older app gets the rect-sized frame with its bars as before.
 // Every play keeps its start in this.restart until its first tick puts it there; a pause, resume, seek (or fill) sent
 // meanwhile changes it (the last word counts), a stop or another play replaces it.
-Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, restore, noUpscale) {
+Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, restore, noUpscale, subs) {
     if (!isVid(id)) return this.emit({ ev: 'error', msg: 'bad id' });
     if (!/^\d{2,4}x\d{2,4}$/.test(String(rect))) rect = '1280x720';
     const own = restore || { ms: 0, paused: false, height: qualityHeight(quality, readJson(this.opts.leaseFile)) };
@@ -2668,7 +2782,7 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
     let chapters;
     try { chapters = mb ? JSON.parse(mb.toString('utf8')).chapters : undefined; } catch (e) { /* none */ }
     this.cur = { id: id, title: meta0.title, durationMs: meta0.duration_s > 0 ? meta0.duration_s * 1000 : undefined, dir: dir, rect: rect, fill: fill, noUpscale: !!noUpscale, gen: gen, height: qualityHeight(quality, readJson(this.opts.leaseFile)),
-        skip: Array.isArray(skip) ? skip.filter((x) => typeof x === 'string') : null, chapters: chapters };
+        skip: Array.isArray(skip) ? skip.filter((x) => typeof x === 'string') : null, chapters: chapters, subs: SUBS_RE.test(subs) ? subs : null };
     const was = this.positions()[id];
     // the furthest of where it was left here and YouTube's own position (at: another device's): seek there on the first tick
     if (!restore && !own.sought) own.ms = !this.opts.resume ? 0 : Math.max(was && !was.done && was.ms > 10000 ? was.ms : 0, Number(at) > 10000 ? Math.floor(Number(at)) : 0);
@@ -2697,8 +2811,10 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
                 if (x && x.id === id) await withTimeout(x.done, 8000, 'prefetch').catch(() => undefined);
                 if (gen !== this.gen) return undefined;
                 headMs = await this.fetchVideo(id, dir, k ? 'retry' : undefined);
+                this.botUntil = 0;
                 break;
             } catch (e) {
+                this.botRefused(e.message);
                 if (gen !== this.gen) return undefined;
                 if (/^vp9:/.test(e.message) && !vp9Again) { vp9Again = true; k--; continue; } // again at once, as H.264
                 // the video itself refused (gone, private, members, age): no retry; else the network, maybe back soon
@@ -2715,7 +2831,7 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
             }
         }
         if (gen !== this.gen) return undefined;
-    }
+    } else { this.loadCaptions(id); this.fetchCaptions(id); }   // cached or downloaded: its captions.json, if any (an unplayable folder's is wiped with it), else fetched
     try { const now = new Date(); fs.utimesSync(dir, now, now); } catch (e) { /* LRU recency only */ }
     this.sendExtras();
     this.loadSegments(this.cur).catch((e) => this.log('sponsorblock: ' + e));
@@ -2730,6 +2846,7 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
     this.headFile = false;
     this.sawPlay = false;
     this.ticking = false;
+    this.pictureHeld = false;
     this.lastTickAt = Date.now();
     try {
         // never connect before the leftover sweep; a car without the services: the line that says so
@@ -2880,7 +2997,8 @@ Daemon.prototype.fetchVideo = function (id, dir, how, at) {
         const sargs = !stream ? [] : ['--stream', this.opts.streamAheadMs + ',' + this.opts.streamBehindMs]
             .concat(vram ? ['--video-dir', vram, '--budget', String(this.opts.ramBudget)] : [], startMs > 0 ? ['--start-ms', String(startMs)] : [],
                 at && at.videoOnly ? ['--video-only'] : []);
-        const child = this.spawnJob(['fetch', '--cache-dir', this.ytc(), '--height', String(this.cur.height || 720)].concat(this.avc1Only ? ['--avc1'] : [], info, sargs, this.pyzArgs(), ['--', id, dir]));
+        const child = this.spawnJob(['fetch', '--cache-dir', this.ytc(), '--height', String(this.cur.height || 720)].concat(this.avc1Only ? ['--avc1'] : [], info, sargs,
+            c.subs ? ['--subs', c.subs] : [], this.pyzArgs(), ['--', id, dir]));
         if (child.stdin) child.stdin.on('error', () => { /* it ended: close says */ });
         this.fetcher = child;
         this.preparing = id;
@@ -2941,7 +3059,8 @@ Daemon.prototype.fetchVideo = function (id, dir, how, at) {
                 if (m.title) this.cur.title = String(m.title);
                 if (m.duration_s > 0) this.cur.durationMs = m.duration_s * 1000;
                 if (Array.isArray(m.chapters)) this.cur.chapters = m.chapters;
-            } else if (m.ev === 'audio') pct(0.7 * (Number(m.pct) || 0));
+            } else if (m.ev === 'captions') this.loadCaptions(id);
+            else if (m.ev === 'audio') pct(0.7 * (Number(m.pct) || 0));
             else if (m.ev === 'audio_head' && Number(m.ms) > 0) { if (head === null) { head = Number(m.ms); pct(70); } }
             else if (m.ev === 'audio_ready') {
                 audio = true;
@@ -2954,7 +3073,7 @@ Daemon.prototype.fetchVideo = function (id, dir, how, at) {
                 if (ytdecAgain && this.child && this.ticking) { // the index begun again: a ytdec reading it from the start, at the clock
                     ytdecAgain = false;
                     this.killYtdec();
-                    this.spawnYtdec(this.paused || this.headWait ? this.elapsed : this.elapsed + (Date.now() - this.lastTickAt));
+                    this.spawnYtdec(this.paused || this.headWait ? this.elapsed : this.clockNow());
                 }
                 if (audio || head !== null) pct(70 + 29 * Math.min(1, this.fetchedMs / this.opts.startVideoMs));
             } else if (m.ev === 'done') done = true;
@@ -3042,7 +3161,7 @@ Daemon.prototype.restreamLater = function (why) {
     this.log('fetch ' + c.id + ': ' + why + ' - the video again in ' + wait + ' ms (' + c.restreamDied + ' of 5)');
     sleep(wait).then(() => {
         if (gen !== this.gen || this.cur !== c || this.fetcher) return;
-        this.restream(this.paused || this.headWait ? this.elapsed : this.elapsed + (Date.now() - this.lastTickAt), 'the fetch ended: ' + why);
+        this.restream(this.paused || this.headWait ? this.elapsed : this.clockNow(), 'the fetch ended: ' + why);
     }).catch((e) => this.log(e));
     return true;
 };
@@ -3084,8 +3203,8 @@ Daemon.prototype.failPlayback = async function (msg) {
     await Promise.all([this.audio.release(), this.stopFetch()]);
     if (g !== this.gen) return;   // a new video (or a stop) came in meanwhile: the error was the old one's
     this.setState('error');
-    // offline: no uplink lease, or the network's own words (the app then points to the downloads)
-    const offline = !fs.existsSync(this.opts.leaseFile) || NET_RE.test(msg);
+    // offline: no uplink lease, the network's own words, or YouTube refusing the connection (the app then points to the downloads)
+    const offline = !fs.existsSync(this.opts.leaseFile) || NET_RE.test(msg) || BOT_RE.test(msg);
     this.emit(Object.assign({ ev: 'error', msg: plainError(msg) }, offline ? { offline: true } : {}));
     this.pumpDownload();
 };
@@ -3108,6 +3227,7 @@ Daemon.prototype.stop = async function (reason) {
     if (this.tickWaiter) { const w = this.tickWaiter; this.tickWaiter = null; w(); }
     this.ticking = false;
     this.killYtdec();
+    this.killCaptions();
     await Promise.all([this.audio.release(), this.stopFetch()]);
     if (g !== this.gen) return;   // another stop or a play came in while this one waited: the late tail would wipe it
     if (reason) {
@@ -3126,6 +3246,7 @@ Daemon.prototype.pause = async function () {
     if (this.waiting()) return;
     if (this.state !== 'playing') return;
     this.paused = true;
+    this.pictureHeld = false;   // resume() lets ytdec go
     this.toYtdec('pause');
     this.setState('paused'); // at once: the button's reply can take seconds, and a second tap must not send it twice
     // the MediaPlayer answers OK to PAUSE (and PLAY) and plays on (car, 2026-11-03); STOP does stop it, and resume()
@@ -3227,6 +3348,7 @@ Daemon.prototype.replayingNow = function () { return !!this.replaying && this.re
 Daemon.prototype.replayFile = async function (why, me) {
     const gen = me.gen, gone = () => gen !== this.gen || this.replaying !== me;
     this.sawPlay = false; // the new file's own STOP/PLAY is not a stop mid-file
+    this.pictureHeld = false;
     this.ytdecSeek(this.stoppedAt);
     this.toYtdec('resume');
     try {
@@ -3310,7 +3432,7 @@ Daemon.prototype.setFill = function (on) {
     c.fill = on;
     if (!this.child) return; // the next ytdec takes it
     this.killYtdec();
-    this.spawnYtdec(this.paused || this.headWait ? this.elapsed : this.elapsed + (Date.now() - this.lastTickAt));
+    this.spawnYtdec(this.paused || this.headWait ? this.elapsed : this.clockNow());
 };
 // Video quality while playing: the same video fetched again at that height, from where it is (under 10 s too), paused
 // if it was. A restart already under way carries its place and mode over; the last quality asked wins.
@@ -3328,7 +3450,7 @@ Daemon.prototype.refetch = async function (quality, h) {
     await this.stop(null);
     if (this.restart !== restore) return undefined;   // stopped, replaced or asked again meanwhile: this one is cancelled
     this.rmTree(c.dir);
-    return this.play(c.id, c.rect, c.fill, null, quality, c.skip, restore, c.noUpscale);
+    return this.play(c.id, c.rect, c.fill, null, quality, c.skip, restore, c.noUpscale, c.subs);
 };
 
 // ---- MediaPlayer events
@@ -3375,6 +3497,11 @@ Daemon.prototype.onTime = function (v) {
     }
     this.savePos(false);
     if (this.cur.track && Date.now() - this.cur.track.at > 60000) this.ping(this.cur, true);
+    if (this.pictureHeld) {
+        this.pictureHeld = false;
+        this.lastProgress = Date.now(); this.played = 0;
+        this.toYtdec('resume');
+    }
     this.toYtdec('clock ' + v.elapsed + ' ' + monoMs());
     this.feedPos(v.elapsed, false);
     this.catchUp(v.elapsed);
@@ -3412,6 +3539,7 @@ Daemon.prototype.onPlayerState = function (v) {
         this.stoppedAt = this.elapsed;
         this.heldAt = null;   // stopped by itself: no STOP of ours to repeat
         this.paused = true;
+        this.pictureHeld = false;
         this.toYtdec('pause');
         this.setState('paused');
     }
@@ -3517,7 +3645,7 @@ Daemon.prototype.spawnYtdec = function (seekMs) {
     this.ytdecKnew = this.fetchedMs;   // its index at the start: the video fetched so far
     this.videoBehind = seekMs !== null && seekMs + 1000 >= this.fetchedMs;
     if (seekMs !== null) this.toYtdec('seek ' + seekMs);
-    if (this.paused || this.headWait) this.toYtdec('pause');
+    if (this.paused || this.headWait || this.pictureHeld) this.toYtdec('pause');
     if (!this.videoOn) this.toYtdec('video 0');
     this.log('ytdec ' + args.join(' ') + (seekMs !== null ? ' (restart at ' + seekMs + ')' : ''));
 };
@@ -3527,10 +3655,27 @@ Daemon.prototype.spawnYtdec = function (seekMs) {
 // there, which reads all of it; past the video fetched: the seek now, a new ytdec at the clock once it is (checkBuffering)
 Daemon.prototype.ytdecSeek = function (ms) {
     if (!this.child) return;
+    this.eof = false;   // (ytdec's own goes at a seek too)
     if (ms + 1000 < this.ytdecKnew) { this.toYtdec('seek ' + ms); return; }
     if (ms + 1000 < this.fetchedMs) { this.killYtdec(); this.spawnYtdec(ms); return; }
     this.videoBehind = true;
     this.toYtdec('seek ' + ms);
+};
+// where the player is now: on from its last time, or there when it stopped sending them (the car holds our sound)
+Daemon.prototype.clockNow = function () {
+    const gap = Date.now() - this.lastTickAt;
+    return gap > this.opts.tickGapMaxMs ? this.elapsed : this.elapsed + gap;
+};
+// ytdec's clock runs on by itself between ours: with the sound held by the car the picture went on without it, and
+// `video 1` sought ahead of it, then no frame was due until the sound caught up (RG5PU8, C82BLP: a frozen picture, the
+// watchdog's restart). So ytdec waits at the player's last time; the next one lets it go (onTime)
+Daemon.prototype.holdPicture = function () {
+    if (this.pictureHeld || !this.child || !this.ticking || !this.elapsed || this.state !== 'playing' || this.paused || this.restart || this.headWait ||
+        this.switching || this.recovering || this.eof || (this.settle && Date.now() < this.settle.until) || this.replayingNow() || Date.now() - this.lastTickAt <= this.opts.tickGapMaxMs) return;
+    this.pictureHeld = true;
+    this.log('audio: no time from the player since ' + this.elapsed + ', the picture waits there');
+    this.toYtdec('clock ' + this.elapsed + ' ' + monoMs());
+    this.toYtdec('pause');
 };
 Daemon.prototype.toYtdec = function (line) {
     if (!this.child) return;
@@ -3543,6 +3688,7 @@ Daemon.prototype.onYtdecLine = function (child, l) {
     if (m.ev === 'stats') {
         if (typeof m.decoded === 'number' && m.decoded !== this.lastDecoded) {
             this.lastDecoded = m.decoded;
+            if (m.decoded > 0 && this.cur) this.framesOf = this.cur.id;   // ytdec decoded this video here: VP9 works on this car
             this.lastProgress = Date.now(); this.played = 0;
         }
     } else if (m.ev === 'ready') {
@@ -3584,6 +3730,9 @@ Daemon.prototype.setAvc1 = function () {
 };
 Daemon.prototype.ytdecCodec = function (child) {
     if (child !== this.child) return undefined;
+    // U8J9FH: back from a 28-min pause, a new ytdec got no frame out of a video it had decoded half an hour before, and
+    // the car went H.264 for good: exit 4 on a video already decoded here is a death (restart once), not a codec verdict
+    if (this.cur && this.framesOf === this.cur.id) return this.ytdecDied(child, 'exit 4 on a video it decoded before');
     this.child = null;
     const c = this.cur;
     if (!this.ticking || !c) return undefined;
@@ -3613,8 +3762,8 @@ Daemon.prototype.close = async function () {
     this.closed = true;   // no download starts from here (a stop, a late client-gone)
     if (this.micHeld) { clearTimeout(this.micHeld.timer); this.micHeld = null; }
     this.timers.forEach(clearInterval);
-    [this.spare, this.extracting, this.ytdlpRun].forEach((x) => { if (x) { try { x.child.kill('SIGKILL'); } catch (e) { /* gone */ } } });
-    this.spare = this.extracting = this.ytdlpRun = null;
+    [this.spare, this.extracting, this.ytdlpRun, this.captioning].forEach((x) => { if (x) { try { x.child.kill('SIGKILL'); } catch (e) { /* gone */ } } });
+    this.spare = this.extracting = this.ytdlpRun = this.captioning = null;
     this.account.close();
     const rc = this.rc.close();   // the phone remote off and its rule removed, alongside the audio release (4 s exit)
     await Promise.all([this.stop(null), this.stopDownload()]);   // (a cut download starts again from scratch at the next start)

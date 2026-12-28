@@ -14,7 +14,12 @@
 // go in <dir>. Its video events' ms start at from_ms (a spill: 0) (+5000, +12000). --video-only: no audio steps or files. Every stdin line after
 // the job (the daemon's "pos <ms>") is appended to <ctl>.stdin (emptied when a job starts). <ctl> "trim" while running: one
 // {ev:trim, ms:30000, bytes:1048576}. A done ends the process even with stdin open. <ctl>.slow: SIGTERM exits only after that many ms.
+// --subs <hl>: after meta, captions.json in <dir> (CAPTIONS: text ZZSENTINEL, two good cues among bad ones) and {ev:captions, n, lang, kind}
+// (never the text); <ctl>.captions "link": captions.json is a symlink to such a file instead.
+// captions (--subs <hl> -- <id> <dir>): logs {argv, served, pid} to <ctl>.capjob.log, then writes captions.json (CAPTIONS) in <dir>,
+// says {ev:captions, n, lang, kind}, a ZZSENTINEL line on stderr (the daemon must not log it) and exits 0; <ctl>.capjob "hold": runs until killed.
 const fs = require('fs');
+const CAPTIONS = { lang: 'en', kind: 'manual', cues: [[0, 1000, 'ZZSENTINEL one'], ['x', 2000, 'bad'], [1500, 2500, 'ZZSENTINEL two\nline'], [3000, 4000], [5000, 6000, 7]] };
 const path = require('path');
 const readline = require('readline');
 const ctl = process.argv[2];
@@ -32,8 +37,20 @@ function run(args, served) {
 if (args[0] === 'update') return update(args);
 const id = args[args.length - 2];
 let dir = args[args.length - 1];
+if (args[0] === 'captions') {
+    fs.writeFileSync(ctl + '.capjob.log', JSON.stringify({ argv: args, served: served, pid: process.pid }));
+    let how = '';
+    try { how = fs.readFileSync(ctl + '.capjob', 'utf8').trim(); } catch (e) { /* plain */ }
+    if (how === 'hold') return setInterval(() => undefined, 1000);
+    return setTimeout(() => {
+        fs.writeFileSync(path.join(dir, 'captions.json'), JSON.stringify(CAPTIONS));
+        process.stderr.write('ZZSENTINEL on stderr\n');
+        process.stdout.write(JSON.stringify({ ev: 'captions', n: 2, lang: 'en', kind: 'manual' }) + '\n', () => process.exit(0));
+    }, 150);
+}
 if (args[0] === 'extract') {
     fs.writeFileSync(ctl + '.extract', JSON.stringify({ argv: args, served: served }));
+    if (fs.existsSync(ctl + '.extracterr')) return say({ ev: 'error', msg: fs.readFileSync(ctl + '.extracterr', 'utf8') });   // <ctl>.extracterr: that error
     setTimeout(() => { fs.mkdirSync(path.dirname(dir), { recursive: true }); fs.writeFileSync(dir, JSON.stringify({ id: id })); say({ ev: 'info', id: id }); }, 150);
     return;
 }
@@ -57,6 +74,13 @@ const failStart = () => { if (start === 'fail') { say({ ev: 'error', msg: 'boom'
 const steps = [
     () => { fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ id: id, title: 'Fetched ' + id, channel: 'C', duration_s: 600 })); say({ ev: 'meta', title: 'Fetched ' + id, duration_s: 600 }); }
 ];
+if (argOf('--subs')) steps.push(() => {
+    const f = path.join(dir, 'captions.json');
+    let how = '';
+    try { how = fs.readFileSync(ctl + '.captions', 'utf8').trim(); } catch (e) { /* a plain file */ }
+    if (how === 'link') { fs.writeFileSync(ctl + '.captions.json', JSON.stringify(CAPTIONS)); fs.symlinkSync(ctl + '.captions.json', f); } else fs.writeFileSync(f, JSON.stringify(CAPTIONS));
+    say({ ev: 'captions', n: 2, lang: 'en', kind: 'manual' });
+});
 if (stream && !spill) steps.push(() => { failStart(); if (!fs.existsSync(vdir)) fs.mkdirSync(vdir); say({ ev: 'stream', ahead_ms: 120000, behind_ms: behind, need: 5000000, video_bytes: 20000000, from_ms: fromMs, fragment: Math.floor(fromMs / 4000) + 1, fragments: 150, dir: vdir, stored: ram ? 'ram' : 'flash', codec: 'h264' }); });
 if (!videoOnly) steps.push(
     () => { failStart(); fs.writeFileSync(path.join(dir, 'audio.m4a.part'), 'a'); say({ ev: 'audio', pct: 50 }); },

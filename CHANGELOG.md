@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0 (app) and 1.3.0 (service)
+
+RideTube's app 0.7.2 to 0.7.5 and service 0.5.13 to 0.5.16 (JustAnotherPU):
+
+- **Subtitles**: a button in the player (page and full screen) and a setting, off by default. They come in the car's
+  language, translated into it when the video has none in it. Needs the service 1.3.0: with an older one the button is
+  not shown.
+- The picture waits when the car holds the sound (a call, a navigation prompt) and goes on with it; it no longer runs ahead
+  and freezes.
+- When YouTube refuses the connection as a bot, nothing is looked up ahead for 10 minutes and downloads wait instead of
+  failing. When the car changes to another connection (Wi-Fi, another phone), YouTube is asked again within seconds, and a
+  video refused in the last 2 minutes and still on the screen plays again by itself, once.
+- A decoder that fails to restart on a video it already showed is started again; the car no longer stays on H.264 for good.
+- A live video says at once that it can't be played.
+
 ## 1.0.11 (app)
 
 - **iDrive 8**: CarTube opens again. Its page said "did not load ... the kit was loaded without the app's entry module":

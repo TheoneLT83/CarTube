@@ -495,6 +495,47 @@ async function appFrames() {
         speedH({ speedVehicleCentreOfGravity: 0 });
         await sleep(300); await hu.loopFn();
         console.log('ok   podcast mode while driving: no picture, big controls, knob seek, Try again');
+        // subtitles: offered only by a service that has them; switched on mid-play it asks for this video's, each later play carries them
+        const { Recorder } = require(path.join(hu.kitDir, 'record'));
+        const drawnText = [], ot = Recorder.prototype.text;
+        Recorder.prototype.text = function (t) { drawnText.push(String(t)); return ot.apply(this, arguments); };
+        const at = async (ms) => { d.send({ ev: 'time', elapsed: ms, total: 200000 }); await sleep(300); drawnText.length = 0; await hu.loopFn(); };
+        await at(3000);
+        assert.ok(keys().indexOf('p:subs') < 0, 'an older service: no Subtitles button');
+        d.send({ ev: 'hello', service: '1.3.0', caps: ['subs', 'subs_toggle'] });
+        await at(3000);
+        hu.ctx.hmiLanguage = () => 'lt_LT';
+        const row = disp.pageTargets.filter((t) => /^p:(q|full|zoom|loop|subs)$/.test(t.key)).sort((p, q) => p.x - q.x), pw = disp.place.w / disp.place.scale;
+        assert.ok(row.length === 5 && row.every((t, i) => t.x + t.w <= (i < 4 ? row[i + 1].x : pw - 24)), 'the player\'s buttons fit: ' + JSON.stringify(row.map((t) => [t.key, t.x, t.w])) + ' of ' + pw);
+        disp.pageTargets.find((t) => t.key === 'p:subs').run();
+        await lastIs(d, { cmd: 'subs', on: true, lang: 'lt' }, 'switched on: the captions in the car\'s language');
+        d.send({ ev: 'captions', id: 'aaa', lang: 'lt', kind: 'manual', cues: [[2000, 5000, 'Labas rytas'], [6000, 9000, 'one\ntwo']] });
+        d.send({ ev: 'captions', id: 'other', cues: [[0, 99000, 'not this one']] });
+        await at(3000);
+        assert.ok(drawnText.indexOf('Labas rytas') >= 0, 'the cue drawn: ' + drawnText.join('|'));
+        await at(5500); assert.ok(drawnText.indexOf('Labas rytas') < 0, 'past its end: gone');
+        await at(7000); assert.ok(drawnText.indexOf('one') >= 0 && drawnText.indexOf('two') >= 0, 'a line break: two lines');
+        disp.pageTargets.find((t) => t.key === 'p:full').run(); await at(3000);
+        assert.ok(drawnText.indexOf('Labas rytas') >= 0 && keys().indexOf('ov:subs') >= 0, 'full screen: the cue and the button');
+        const fr = disp.pageTargets.filter((t) => /^ov:/.test(t.key) && t.w < 300);
+        fr.forEach((p, i) => fr.slice(i + 1).forEach((q) => assert.ok(p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y, p.key + ' over ' + q.key)));
+        disp.pageTargets.find((t) => t.key === 'ov:subs').run(); await at(3000);
+        assert.ok(drawnText.indexOf('Labas rytas') < 0, 'switched off: not drawn');
+        disp.pageTargets.find((t) => t.key === 'ov:back').run(); await at(3000);
+        hu.ctx.settings.set('subtitles', true);
+        // YouTube refuses the connection; on another one that video plays again by itself, once
+        const refuse = async () => { d.send({ ev: 'state', state: 'error', id: 'aaa', title: 'Song' }); d.send({ ev: 'error', msg: 'fetch: YouTube is blocking this connection as a bot: try another network' }); await sleep(100); };
+        await refuse();
+        const n0 = d.cmds('play').length;
+        d.send({ ev: 'net_changed' });
+        await until(() => d.cmds('play').length === n0 + 1, 2000, 'another connection: played again');
+        assert.strictEqual(d.cmds('play').slice(-1)[0].subs, 'lt', 'with its subtitles');
+        await refuse(); d.send({ ev: 'net_changed' }); await sleep(200);
+        assert.strictEqual(d.cmds('play').length, n0 + 1, 'refused again: not a second time by itself');
+        hu.ctx.settings.set('subtitles', false);
+        Recorder.prototype.text = ot;
+        d.send({ ev: 'state', state: 'playing', id: 'aaa', title: 'Song' }); await at(21000);
+        console.log('ok   subtitles (button, car language, cue times, full screen), a refused video again on another connection');
     } else console.log('skip full-screen player (the stub has no full-screen placement)');
     // back to the list (the overlay's back, or the bar's list button where the HMI runs the screen): DROP_VIDEO
     if (own) disp.onBack(false); else hu.handlers.BTN_LIST();

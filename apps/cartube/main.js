@@ -129,14 +129,28 @@ mgu.run({
         ctl.on('up', () => { model.setConnected(true); changed(); service(); });
         ctl.on('down', () => { model.setConnected(false); changed(); service(); });
         service();
+        let netAgain = null;   // the refused video played again by itself: once, until it plays
         ctl.on('msg', (m) => {
             model.onMsg(m);
+            if (m.ev === 'state' && m.state === 'playing') netAgain = null;
+            // another connection than the one YouTube refused: that video again, if its error is still on the screen and under
+            // 2 minutes old (later, sound starting by itself would surprise the driver)
+            if (m.ev === 'net_changed' && model.state === 'error' && Date.now() - model.errorBot < 120000 && model.id && netAgain !== model.id && mode === 'player' && ui.isVisible('VIEW') && (!ui.hasFocus || ui.hasFocus('VIEW'))) {
+                netAgain = model.id;
+                again();
+            }
             if (m.ev === 'error') log.warn('cartube-d: ' + m.msg);
             if (m.ev === 'state') log.info('cartube-d: ' + m.state + (m.id ? ' ' + m.id : ''));
             if (m.ev === 'auth') { log.info('cartube-d: account ' + m.state); if (m.state === 'signed_in') openFeed(); }
             changed();
         });
         ctl.connect();
+
+        /* ---------- subtitles: in the car's language, else translated into it (the service) ---------- */
+        const subsOn = () => settings.get('subtitles') === true;
+        const subsLang = () => { const l = /^([a-z]{2})(?![a-z])/.exec(String((ctx.hmiLanguage && ctx.hmiLanguage()) || '')); return l ? l[1] : '-'; };
+        const toggleSubs = () => { settings.set('subtitles', !subsOn()); dirty = true; };
+        settings.onChange((key, value) => { if (key === 'subtitles' && value === true && !model.captions) model.subs(subsLang()); });
 
         /* ---------- hidden channels (a channel page's Hide), members-only videos (a setting) ---------- */
         const HIDDEN = path.join(ctx.dataDir, 'hidden.json');
@@ -235,7 +249,7 @@ mgu.run({
             }
             nextAt = 0;
             if (model.id === id && model.active()) return;
-            model.play(id, rect(), settings.get('fill') !== false, it, { quality: settings.get('quality'), skip: sbSkip() });
+            model.play(id, rect(), settings.get('fill') !== false, it, Object.assign({ quality: settings.get('quality'), skip: sbSkip() }, subsOn() && model.canSubs() ? { subs: subsLang() } : {}));
         }
         // from render: ended with a next one -> 5 s to see what comes, then it plays (back to the list cancels)
         function autoNext() {
@@ -569,24 +583,43 @@ mgu.run({
             return e.pid;
         }
 
-        // a title in at most two lines of TW px (the second one ellipsised), cached by title
+        // a title (or a subtitle) in at most two lines of w px, a line break ending the first, the second ellipsised;, cached by text, width and size
         const wraps = new Map();
-        function wrap(cv, s) {
-            let v = wraps.get(s);
+        function wrap(cv, s, w, size, opts) {
+            w = w || TW; size = size || 24; opts = opts || LITB;
+            const wk = w + '|' + size + '|' + s;
+            let v = wraps.get(wk);
             if (v) return v;
-            const words = s.split(/\s+/).filter(Boolean);
+            const nl = s.indexOf('\n'), words = (nl >= 0 ? s.slice(0, nl) : s).split(/\s+/).filter(Boolean);
             let l1 = '', i = 0;
-            for (; i < words.length; i++) { const t = l1 ? l1 + ' ' + words[i] : words[i]; if (cv.textWidth(t, 24, LITB) > TW) break; l1 = t; }
-            let rest = words.slice(i).join(' ');
+            for (; i < words.length; i++) { const t = l1 ? l1 + ' ' + words[i] : words[i]; if (cv.textWidth(t, size, opts) > w) break; l1 = t; }
+            let rest = words.slice(i).concat(nl >= 0 ? s.slice(nl + 1).split(/\s+/).filter(Boolean) : []).join(' ');
             if (!l1 && rest) {                           // one word wider than the tile: cut it
                 let n = rest.length;
-                while (n > 1 && cv.textWidth(rest.slice(0, n), 24, LITB) > TW) n--;
+                while (n > 1 && cv.textWidth(rest.slice(0, n), size, opts) > w) n--;
                 l1 = rest.slice(0, n); rest = rest.slice(n);
             }
-            v = rest ? [l1, fit(cv, rest, 24, TW, LITB)] : [l1];
+            v = rest ? [l1, fit(cv, rest, size, w, opts)] : [l1];
             if (wraps.size > 400) wraps.clear();
-            wraps.set(s, v);
+            wraps.set(wk, v);
             return v;
+        }
+        // the subtitle at the playing position over the picture (x, y, w, h), centred in at most two lines; bottom: the
+        // lowest its box may reach (above the controls), else the picture's
+        function drawSubs(cv, x, y, w, h, bottom) {
+            const cue = videoShown && !noVideo() && subsOn() ? model.cueAt(model.elapsed) : null;
+            if (!cue || !cue.trim()) return;
+            const size = Math.max(26, Math.round(h / 18)), lh = Math.round(size * 1.4), pad = Math.round(size * 0.45);
+            const lines = wrap(cv, cue.trim(), w * 0.8 - 2 * pad, size, LIT);
+            let base = Math.min(y + h * 0.94, (bottom || Infinity) - size * 0.4) - (lines.length - 1) * lh;
+            lines.forEach((l) => {
+                const tw = cv.textWidth(l, size, LIT);
+                if (cv.textWidth(l.replace(/\s+/g, ''), size, LIT) >= 1) {   // (a script the fonts lack: no empty box)
+                    cv.roundRect(x + w / 2 - tw / 2 - pad, base - size, tw + 2 * pad, lh, Math.round(size * 0.25), '#000000b0');
+                    cv.text(l, x + w / 2, base, size, '#ffffff', { literal: true, align: 'center' });
+                }
+                base += lh;
+            });
         }
         if (ctx.onLayout) ctx.onLayout(() => wraps.clear());          // (text widths follow the scale)
 
@@ -937,8 +970,8 @@ mgu.run({
         function drawPlayer(cv) {
             cv.fillRect(0, TOP, W, H - TOP, '#000000');
             cv.fillRect(BOX.x, BOX.y, BOX.w, BOX.h, '#000000');
-            if (videoShown) cv.video(VID, BOX.x, BOX.y, BOX.w, BOX.h, 0);
             const cx = BOX.x + BOX.w / 2, cy = BOX.y + BOX.h / 2 - 10, bot = BOX.y + BOX.h;
+            if (videoShown) { cv.video(VID, BOX.x, BOX.y, BOX.w, BOX.h, 0); drawSubs(cv, BOX.x, BOX.y, BOX.w, BOX.h, model.total > 0 && model.active() && model.state !== 'preparing' ? bot - 80 : 0); }
             // the title and channel over a scrim at the top
             if (model.title) {
                 cv.gradientRect(BOX.x, BOX.y, BOX.w, 130, [[0, '#000000d0'], [1, '#00000000']]);
@@ -986,7 +1019,7 @@ mgu.run({
         function drawPagePlayer(cv) {
             const t = ctx.theme(), pod = model.active() && noVideo(), cx = PBOX.x + PBOX.w / 2, cy = PBOX.y + PBOX.h / 2;
             cv.roundRect(PBOX.x, PBOX.y, PBOX.w, PBOX.h, 12, '#000000');
-            if (videoShown && !pod) cv.video(VID, PBOX.x, PBOX.y, PBOX.w, PBOX.h, 0);
+            if (videoShown && !pod) { cv.video(VID, PBOX.x, PBOX.y, PBOX.w, PBOX.h, 0); drawSubs(cv, PBOX.x, PBOX.y, PBOX.w, PBOX.h); }
             let mid = null;
             if (!model.connected) mid = 'The CarTube service (cartube-d) is not running';
             else if (model.state === 'preparing') {
@@ -1041,7 +1074,8 @@ mgu.run({
             x += 12 + G.button(cv, t, x, oy, 0, 46, 'Full screen', () => { full = true; wake(); }, { key: 'p:full', busy: pod || !videoShown });
             x += 12 + G.button(cv, t, x, oy, 0, 46, fl ? 'Fill' : 'Fit', () => { settings.set('fill', !fl); model.fill(!fl); dirty = true; }, { key: 'p:zoom' });
             const rp = settings.get('repeat') === true;
-            G.button(cv, t, x, oy, 0, 46, rp ? 'Repeat on' : 'Repeat off', () => { settings.set('repeat', !rp); model.loop(!rp); dirty = true; }, { key: 'p:loop' });
+            x += 12 + G.button(cv, t, x, oy, 0, 46, rp ? 'Repeat on' : 'Repeat off', () => { settings.set('repeat', !rp); model.loop(!rp); dirty = true; }, { key: 'p:loop' });
+            if (model.canSubs()) G.button(cv, t, x, oy, 0, 46, subsOn() ? 'Subtitles on' : 'Subtitles off', toggleSubs, { key: 'p:subs' });
         }
         /*
          * The player where the kit runs the screen: the video over the whole surface (no header, no bar), the
@@ -1049,7 +1083,7 @@ mgu.run({
          * the page's px (dx, dy). Hidden, the same keys cover the whole screen and only show it again (the
          * controller stays on its key, so a turn or a press wakes it; a tap anywhere too).
          */
-        const OVK = ['ov:back', 'ov:qr', 'ov:loop', 'ov:rw', 'ov:play', 'ov:ff', 'ov:q', 'ov:zoom', 'ov:bar'];
+        const ovKeys = () => ['ov:back', 'ov:qr', 'ov:loop'].concat(model.canSubs() ? ['ov:subs'] : [], ['ov:rw', 'ov:play', 'ov:ff', 'ov:q', 'ov:zoom', 'ov:bar']);
         // podcast mode (driving): artwork, title, chapter, the bar with chapter ticks and skipped segments, controls
         // a glove can hit (-10 s, play/pause, +10 s, next in the row), the next video, a skipped-sponsor notice
         function drawPodcast(cv, SW, SH, LX, tg, run, live) {
@@ -1141,7 +1175,9 @@ mgu.run({
             cv.xf(1, 0, 0).fillRect(0, 0, pl.w, pl.h, '#000000');
             const pod = model.active() && noVideo();   // driving: podcast mode (no picture, big controls, always shown)
             if (videoShown && !pod) cv.video(VID, 0, 0, pl.w, pl.h, 0);
-            if (!overlay() && !pod) { cv.xf(); OVK.forEach((k) => tg(0, 0, SW, SH, wake, k, 0, k === 'ov:bar' ? turnSeek : undefined)); return; }
+            // (the controls shown: above the progress bar)
+            if (videoShown && !pod) { cv.xf(s, 0, 0); drawSubs(cv, 0, 0, SW, SH, overlay() && model.total > 0 && (model.state === 'playing' || model.state === 'paused') ? SH - 106 : 0); }
+            if (!overlay() && !pod) { cv.xf(); ovKeys().forEach((k) => tg(0, 0, SW, SH, wake, k, 0, k === 'ov:bar' ? turnSeek : undefined)); return; }
             cv.xf(s, 0, 0);
             const LX = HMI.left / s, act = model.active(), live = model.state === 'playing' || model.state === 'paused';
             const cx = SW / 2, cy = SH / 2 - 6, run = (fn) => () => { fn(); wake(); };
@@ -1228,6 +1264,15 @@ mgu.run({
                     cv.quad([[rx + 12, cy - 24], [rx + 24, cy - 13], [rx + 10, cy - 7], [rx + 12, cy - 24]], rp ? C.red : c);
                 });
                 cv.text(rp ? 'Repeat on' : 'Repeat', rx, cy + 76, 22, '#dddddd', { literal: true, align: 'center' });
+                if (model.canSubs()) {
+                    const ux = LX + 330, on = subsOn();   // a screen with two caption lines
+                    ctl('ov:subs', ux, cy, 42, toggleSubs, (c) => {
+                        const k = on ? C.red : c;
+                        cv.strokeRoundRect(ux - 22, cy - 16, 44, 32, 5, 3, k);
+                        cv.roundRect(ux - 13, cy, 26, 3, 1, k); cv.roundRect(ux - 9, cy + 7, 18, 3, 1, k);
+                    });
+                    cv.text(on ? 'Subtitles on' : 'Subtitles', ux, cy + 76, 22, '#dddddd', { literal: true, align: 'center' });
+                }
             } else if (model.state === 'error' && model.id && model.connected) {
                 ctl('ov:play', cx, cy, 58, again, (c) => retryGlyph(cv, cx, cy, 26, c));
                 cv.text('Try again', cx, cy + 100, 26, '#dddddd', { literal: true, align: 'center' });

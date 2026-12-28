@@ -669,6 +669,11 @@ async function runInner(impl) {
         background(name, on) { return life.hold(name, on); },
         signals: require('./signals'),
         theme: () => themes.theme(settings.get('theme')),
+        /** hmiLanguage(): the car's HMI language ("lt_LT", "en_GB": the SDK's CurrentVehicleUnits), null when unknown. */
+        hmiLanguage() {
+            const u = app.currentVehicleUnits;
+            try { return (u && typeof u.getLanguage === 'function' && u.getLanguage()) || null; } catch (e) { return null; }
+        },
         /**
          * controller.grab(true): the iDrive controller's knob, press and tilt go to this app only
          * (the HMI stops moving its focus or opening its menus); BACK, MENU and the touchscreen

@@ -418,6 +418,42 @@ async function main() {
         await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
     });
 
+    // RG5PU8, C82BLP 2026-12-18: the car held the sound, ytdec's own clock ran on, and the picture came back that far ahead
+    await t('no time from the player (the car holds the sound): the picture waits at its last one, goes on at the next', async () => {
+        const gap = d.opts.tickGapMaxMs;
+        const ins = () => ytdecLines().map((l) => l.split(' ').slice(1).join(' ')).filter((l) => /^in (pause|resume|clock|video|seek)/.test(l)).map((l) => l.replace(/^(in clock \d+) .*/, '$1'));
+        fs.writeFileSync(ytlog, ''); setMode('ok');
+        d.opts.tickGapMaxMs = 300;
+        try {
+            await playing();
+            tick(20000);
+            await waitUntil(() => ins().indexOf('in pause') >= 0);
+            c.send({ cmd: 'video', on: false });
+            await sleep(1200);   // the timer again: held once
+            c.send({ cmd: 'video', on: true });
+            await waitUntil(() => ins().indexOf('in video 1') >= 0);
+            assert.strictEqual(d.clockNow(), 20000);
+            c.send({ cmd: 'fill', on: !d.cur.fill });   // a new ytdec meanwhile: there, and waiting too
+            await waitUntil(() => ytdecLines().filter((l) => / argv /.test(l)).length === 2 && ins().filter((l) => l === 'in pause').length === 2);
+            tick(20100);
+            await waitUntil(() => ins().indexOf('in clock 20100') >= 0);
+            assert.deepStrictEqual(ins(), ['in clock 20000', 'in clock 20000', 'in pause', 'in video 0', 'in video 1', 'in seek 20000', 'in pause', 'in resume', 'in clock 20100']);
+            assert.strictEqual(d.pictureHeld, false);
+            // a seek of ours not landed yet, or the video's end: the car holds nothing
+            d.lastTickAt = Date.now() - 1000; d.settle = { ms: 20100, until: Date.now() + 3000 };
+            d.holdPicture();
+            assert.strictEqual(d.pictureHeld, false, 'settling');
+            d.settle = null; d.eof = true;
+            d.holdPicture();
+            assert.strictEqual(d.pictureHeld, false, 'at the end');
+            d.ytdecSeek(20100);   // back from the end
+            d.holdPicture();
+            assert.strictEqual(d.pictureHeld, true, 'else held');
+        } finally { d.opts.tickGapMaxMs = gap; }
+        c.send({ cmd: 'stop' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+    });
+
     await t('no decoded frames for the watchdog period of audio played -> child restarted', async () => {
         fs.writeFileSync(ytlog, ''); setMode('stall');
         await playing();
@@ -1190,6 +1226,73 @@ async function main() {
         assert.strictEqual(d.spare, null, 'spare off: killed');
     });
 
+    await t('YouTube refuses the connection as a bot: said in the log, no prefetch for botHoldMs; a play that works ends it', async () => {
+        const BOT = "YouTube is blocking this connection as a bot: try another network (Wi-Fi or another phone)";
+        const n = logs.length;
+        d.opts.spare = true;
+        d.botUntil = 0;
+        try {
+            fs.writeFileSync(ctl + '.extracterr', BOT);
+            d.prefetch('BotBotBot01');
+            assert.ok(d.extracting);
+            await waitUntil(() => !d.extracting && d.botUntil > Date.now());
+            assert.ok(logs.slice(n).indexOf('prefetch BotBotBot01: ' + BOT) >= 0, logs.slice(n).join('|'));
+            d.prefetch('BotBotBot02');
+            assert.strictEqual(d.extracting, null, 'not asked');
+            fs.unlinkSync(ctl + '.extracterr');
+            fs.writeFileSync(ctl, '');
+            await fetchPlay('BotBotBot03');                         // what the user plays is still asked for
+            assert.strictEqual(d.botUntil, 0);
+            c.send({ cmd: 'stop' });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+            fs.writeFileSync(ctl, 'err:' + BOT);
+            c.clear();
+            c.send({ cmd: 'play', id: 'BotBotBot04', rect: '1280x720' });
+            assert.strictEqual((await c.waitFor((x) => x.ev === 'error' && x.msg.indexOf(BOT) >= 0)).offline, true, 'the app points to the downloads');
+            assert.ok(d.botUntil > Date.now(), 'a refused play too');
+        } finally { d.opts.spare = false; d.keepWarm(); d.botUntil = 0; fs.writeFileSync(ctl, ''); rmrf(ctl + '.extracterr'); }
+    });
+
+    await t('another connection than the one YouTube refused: the hold ends and the app is told once; a renewal, a first look or no refusal: nothing', async () => {
+        const lease = path.join(tmp, 'net.json'), was = d.opts.leaseFile, wasProxy = d.proxySetting;
+        const put = (o) => fs.writeFileSync(lease, JSON.stringify(Object.assign({ interface: 'wlan0', ip: '172.20.10.4', router: '172.20.10.1', dns: ['1.1.1.1'], updated: 'a' }, o)));
+        const told = () => c.evs.filter((x) => x.ev === 'net_changed').length;
+        const look = async (n, why) => { d.netTick(); await sleep(60); assert.strictEqual(told(), n, why); };
+        const refuse = () => { d.botUntil = 0; d.botRefused('YouTube is blocking this connection as a bot'); };
+        d.opts.leaseFile = lease; d.netSeen = undefined; d.botBackAt = 0; c.clear();
+        const n = logs.length;
+        try {
+            put(); refuse();
+            assert.ok(logs.slice(n).some((l) => /refuses this connection \(an iPhone hotspot\)$/.test(l)), logs.slice(n).join('|'));
+            await look(0, 'just refused');
+            d.netSeen = undefined;
+            await look(0, 'the first look');
+            d.netSeen = ''; refuse();
+            await look(0, 'the lease came and was refused between two looks: the same connection');
+            assert.ok(d.botUntil > Date.now(), 'refused between two looks: held');
+            put({ updated: 'b', dns: ['8.8.8.8'] });
+            await look(0, 'a renewal');
+            assert.ok(d.botUntil > Date.now(), 'still held');
+            fs.unlinkSync(lease);
+            await look(0, 'gone: nothing to ask on');
+            assert.ok(d.botUntil > Date.now(), 'gone: still held');
+            put();
+            await look(1, 'gone and back');
+            assert.strictEqual(d.botUntil, 0, 'the hold ended');
+            refuse(); fs.unlinkSync(lease); d.netTick(); put();
+            await look(1, 'refused again, gone and back again: not asked at every flap');
+            assert.ok(d.botUntil > Date.now(), 'a flap: still held');
+            d.botUntil = 0;
+            put({ ip: '192.168.1.7', router: '192.168.1.1' });
+            await look(1, 'no refusal: not told');
+            refuse(); put({ ip: '10.0.0.7', router: '10.0.0.1' });
+            await look(2, 'another network');
+            refuse(); d.proxySetting = function () { this.proxyKey = 'other'; return null; };
+            await look(3, 'another proxy setting');
+            assert.ok(!logs.slice(n).some((l) => /network: .*\d+\.\d+\.\d+/.test(l)), 'no address in the log');
+        } finally { d.proxySetting = wasProxy; d.proxyKey = undefined; d.opts.leaseFile = was; d.netSeen = undefined; d.botUntil = 0; d.botBackAt = 0; rmrf(lease); }
+    });
+
     await t('extras: chapters + SponsorBlock (hashed prefix, cached), a segment skipped once; position kept, resumed', async () => {
         const id = 'SSSSSSSSSS1', dir = path.join(cache, id);
         mkVideo(id);
@@ -1792,6 +1895,225 @@ async function main() {
         assert.strictEqual(fetchLog().argv[fetchLog().argv.indexOf('--height') + 1], '480');
         c.send({ cmd: 'stop' });
         await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+    });
+
+    await t('subsLang: a language from the app wins, true is hello\'s (none: -), anything else none', async () => {
+        const hl = d.hl;
+        d.hl = null; assert.deepStrictEqual([true, 'lt', '-', 'LT', 'x y', false, undefined].map((v) => d.subsLang(v)), ['-', 'lt', '-', null, null, null, null]);
+        d.hl = 'de'; assert.strictEqual(d.subsLang(true), 'de'); d.hl = hl;
+    });
+    // ---- subtitles v1 (the play's `subs`): --subs on the fetch, captions.json read as meta.json is, its text never logged
+    const SUBS_CUES = [[0, 1000, 'ZZSENTINEL one'], [1500, 2500, 'ZZSENTINEL two\nline']];
+    const hasSentinel = (s) => String(s).indexOf('ZZSENTINEL') >= 0;
+    await t('subtitles: play subs:true -> --subs <hello lang> (none: -) on the fetch, the cues to the app (bad ones dropped), again on status, not in extras; never the text in the log or Send logs; a symlink not followed; no subs: no --subs', async () => {
+        assert.ok(CAPS.indexOf('subs') >= 0, 'cap subs');
+        c.clear();
+        c.send({ cmd: 'hello', app: '0.7.0', lang: 'de' });
+        await waitUntil(() => d.hl === 'de');
+        fs.writeFileSync(ctl, ''); setMode('ok');
+        const id = 'SUBSVIDEO01', n = logs.length;
+        c.clear();
+        c.send({ cmd: 'play', id: id, rect: '1280x720', subs: true });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'playing', 4000);
+        const argv = fetchLog().argv;
+        assert.ok(argv.indexOf('--subs') > 0 && argv[argv.indexOf('--subs') + 1] === 'de', argv.join(' '));
+        assert.deepStrictEqual(argv.slice(-3), ['--', id, path.join(cache, id)]);
+        const want = { ev: 'captions', id: id, lang: 'en', kind: 'manual', cues: SUBS_CUES };
+        assert.deepStrictEqual(await c.waitFor((x) => x.ev === 'captions'), want);
+        assert.ok(logs.slice(n).indexOf('captions: 2 cues manual en') >= 0, logs.slice(n).join(' | '));
+        c.evs.filter((x) => x.ev === 'extras').forEach((x) => assert.deepStrictEqual(Object.keys(x).sort(), ['chapters', 'ev', 'id', 'segments'], 'not in extras'));
+        c.clear();
+        c.send({ cmd: 'status' });
+        assert.deepStrictEqual(await c.waitFor((x) => x.ev === 'captions'), want, 'again on status');
+        // the app got the text; the ring, the log and a report (Send logs) never do; the count line does (the control)
+        assert.ok(!d.ring.some(hasSentinel) && !logs.some(hasSentinel), 'no caption text in the log');
+        assert.ok(d.ring.some((l) => l.indexOf('captions: 2 cues manual en') > 0), 'the count line is in the ring');
+        const rep = d.report('0.7.0', []).log;
+        assert.ok(rep.indexOf('captions: 2 cues') >= 0 && !hasSentinel(rep), 'report');
+        c.send({ cmd: 'stop' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+        // no language from hello (zh-CN): --subs -; ytfetch says captions but captions.json is a symlink: not followed, nothing sent
+        d.hl = null;
+        fs.writeFileSync(ctl + '.captions', 'link');
+        c.clear();
+        c.send({ cmd: 'play', id: 'SUBSVIDEO02', rect: '1280x720', subs: true });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'playing', 4000);
+        const argv2 = fetchLog().argv;
+        assert.ok(argv2.indexOf('--subs') > 0 && argv2[argv2.indexOf('--subs') + 1] === '-', argv2.join(' '));
+        await sleep(200);
+        assert.ok(fs.lstatSync(path.join(cache, 'SUBSVIDEO02', 'captions.json')).isSymbolicLink(), 'the fake made the link');
+        assert.ok(!c.evs.some((x) => x.ev === 'captions') && !d.cur.captions, 'a symlink is not read');
+        fs.unlinkSync(ctl + '.captions');
+        c.send({ cmd: 'stop' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+        // no subs: no --subs at all (so ytfetch.py fetches no captions), nothing sent
+        d.hl = 'de';
+        await fetchPlay('SUBSVIDEO03');
+        assert.strictEqual(fetchLog().argv.indexOf('--subs'), -1, fetchLog().argv.join(' '));
+        await sleep(200);
+        assert.ok(!c.evs.some((x) => x.ev === 'captions') && !fs.existsSync(path.join(cache, 'SUBSVIDEO03', 'captions.json')));
+        c.send({ cmd: 'stop' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+        d.hl = null;
+        ['SUBSVIDEO01', 'SUBSVIDEO02', 'SUBSVIDEO03'].forEach((x) => rmrf(path.join(cache, x)));
+    });
+
+    await t('subtitles: a cached play sends its captions.json (no fetch); subs off: nothing; over 512 KiB, a symlink or malformed: nothing, and never the text in the log', async () => {
+        const id = 'SUBSCACHE01', dir = mkVideo(id), f = path.join(dir, 'captions.json');
+        const cue = (text) => JSON.stringify({ lang: 'fr', kind: 'asr', cues: [[10, 20, text], [30, 40, null]] });
+        const play = async (subs) => {
+            c.clear();
+            c.send({ cmd: 'play', id: id, rect: '1280x720', subs: subs });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'playing', 4000);
+            await sleep(100);
+            return c.evs.filter((x) => x.ev === 'captions');
+        };
+        fs.writeFileSync(f, cue('ZZSENTINEL cached'));
+        fs.writeFileSync(ctl + '.log', '{}');   // (a fetch would write its own)
+        assert.deepStrictEqual(await play(true), [{ ev: 'captions', id: id, lang: 'fr', kind: 'asr', cues: [[10, 20, 'ZZSENTINEL cached']] }]);
+        assert.deepStrictEqual(fetchLog(), {}, 'no fetch');
+        assert.deepStrictEqual(await play(undefined), [], 'subs off: nothing sent');
+        assert.strictEqual(d.cur.captions, undefined, 'nor read');
+        fs.writeFileSync(f, cue('ZZSENTINEL ' + 'x'.repeat(512 << 10)));
+        assert.deepStrictEqual(await play(true), [], 'over 512 KiB');
+        fs.writeFileSync(f, cue('y'.repeat((512 << 10) - cue('').length)));
+        assert.strictEqual(fs.statSync(f).size, 512 << 10);
+        assert.strictEqual((await play(true)).length, 1, 'exactly 512 KiB is read (the control)');
+        const real = path.join(tmp, 'captions-elsewhere.json');
+        fs.writeFileSync(real, cue('ZZSENTINEL linked'));
+        fs.unlinkSync(f); fs.symlinkSync(real, f);
+        assert.deepStrictEqual(await play(true), [], 'a symlink is not followed');
+        fs.unlinkSync(f); fs.writeFileSync(f, '{"lang":"fr","cues":[[1,2,"ZZSENTINEL broken"');
+        assert.deepStrictEqual(await play(true), [], 'malformed');
+        fs.writeFileSync(f, JSON.stringify({ lang: 'ZZSENTINEL', kind: 'ZZSENTINEL', cues: [[1, 2, 'ok']] }));
+        assert.deepStrictEqual(await play(true), [{ ev: 'captions', id: id, lang: '', kind: '', cues: [[1, 2, 'ok']] }], 'an odd lang / kind is dropped');
+        assert.ok(!d.ring.some(hasSentinel) && !logs.some(hasSentinel), 'no caption text (nor a parse error quoting it) in the log');
+        c.send({ cmd: 'stop' });
+        await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+        rmrf(dir);
+    });
+
+    await t('subtitles: a cached play with subs and no captions.json -> one captions job (--subs <lang>, its folder), its cues to the app, only its exit logged; captions.json there or subs off: no job; a new play and a stop kill a running one', async () => {
+        const capLog = () => { try { return JSON.parse(fs.readFileSync(ctl + '.capjob.log', 'utf8')); } catch (e) { return null; } };
+        const id = 'SUBSJOBVID1', dir = mkVideo(id), id2 = 'SUBSJOBVID2', dir2 = mkVideo(id2);
+        const play = async (vid, subs) => {
+            c.clear();
+            c.send({ cmd: 'play', id: vid, rect: '1280x720', subs: subs });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'playing', 4000);
+        };
+        const want = { ev: 'captions', id: id, lang: 'en', kind: 'manual', cues: SUBS_CUES };
+        const clean = () => [ctl + '.capjob', ctl + '.capjob.log'].forEach((f) => { try { fs.unlinkSync(f); } catch (e) { /* none */ } });
+        try {
+            clean();
+            c.send({ cmd: 'hello', app: '0.7.0', lang: 'de' });
+            await waitUntil(() => d.hl === 'de');
+            const n = logs.length;
+            await play(id, undefined);
+            assert.ok(!d.captioning, 'subs off: no job');
+            await sleep(300);
+            assert.strictEqual(capLog(), null, 'subs off: no job');
+            await play(id, true);   // (the control: the same folder with subs)
+            assert.deepStrictEqual(await c.waitFor((x) => x.ev === 'captions', 4000), want);
+            const a = capLog().argv;
+            assert.ok(a[0] === 'captions' && a[a.indexOf('--subs') + 1] === 'de', a.join(' '));
+            assert.deepStrictEqual(a.slice(-3), ['--', id, dir]);
+            await waitUntil(() => logs.indexOf('captions job: ' + id + ' exit 0') >= 0);
+            assert.ok(!d.captioning, 'done');
+            assert.ok(!d.ring.some(hasSentinel) && !logs.some(hasSentinel), 'no caption text, nor its stderr, in the log');
+            assert.ok(logs.slice(n).every((l) => !/^captions job/.test(l) || /^captions job: SUBSJOBVID1 exit 0$/.test(l)), logs.slice(n).join(' | '));
+            fs.unlinkSync(ctl + '.capjob.log');
+            await play(id, true);
+            assert.deepStrictEqual(await c.waitFor((x) => x.ev === 'captions', 4000), want, 'read from the file it wrote');
+            assert.ok(!d.captioning, 'captions.json there: no job');
+            await sleep(300);
+            assert.strictEqual(capLog(), null, 'captions.json there: no job');
+            // a job still running: killed by the next play, and by a stop; a late line of it would load nothing
+            fs.writeFileSync(ctl + '.capjob', 'hold');
+            await play(id2, true);
+            await waitUntil(() => capLog() && d.captioning);
+            assert.deepStrictEqual(capLog().argv.slice(-2), [id2, dir2]);
+            await play(id, undefined);
+            assert.ok(!d.captioning, 'the new play dropped it');
+            await waitUntil(() => logs.indexOf('captions job: ' + id2 + ' exit SIGKILL') >= 0);
+            fs.unlinkSync(ctl + '.capjob.log');
+            await play(id2, true);
+            await waitUntil(() => capLog() && d.captioning);
+            const pid = capLog().pid;
+            c.send({ cmd: 'stop' });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+            await waitUntil(() => logs.filter((l) => l === 'captions job: ' + id2 + ' exit SIGKILL').length === 2);
+            assert.throws(() => process.kill(pid, 0), 'gone after the stop');
+            assert.ok(!fs.existsSync(path.join(dir2, 'captions.json')));
+            // every job logs its exit: exactly these three ran
+            assert.deepStrictEqual(logs.slice(n).filter((l) => /^captions job/.test(l)), ['captions job: ' + id + ' exit 0', 'captions job: ' + id2 + ' exit SIGKILL', 'captions job: ' + id2 + ' exit SIGKILL']);
+        } finally {
+            clean();
+            if (d.cur) { c.send({ cmd: 'stop' }); await c.waitFor((x) => x.ev === 'state' && x.state === 'idle').catch(() => undefined); }
+            d.hl = null;
+            [dir, dir2].forEach(rmrf);
+        }
+    });
+    await t('subtitles: `subs` {on} during a play that started without them -> its captions job (hello\'s lang) and cues; again: the cues, no second job; nothing playing or off: nothing', async () => {
+        const capLog = () => { try { return JSON.parse(fs.readFileSync(ctl + '.capjob.log', 'utf8')); } catch (e) { return null; } };
+        const id = 'SUBSTOGVID1', dir = mkVideo(id);
+        const clean = () => [ctl + '.capjob', ctl + '.capjob.log'].forEach((f) => { try { fs.unlinkSync(f); } catch (e) { /* none */ } });
+        try {
+            clean();
+            c.send({ cmd: 'hello', app: '0.7.4', lang: 'de' });
+            assert.ok((await c.waitFor((x) => x.ev === 'hello')).caps.indexOf('subs_toggle') >= 0, 'the cap');
+            c.send({ cmd: 'subs', on: true });   // nothing playing
+            await sleep(200);
+            assert.ok(!d.captioning && capLog() === null, 'nothing playing: no job');
+            c.clear();
+            c.send({ cmd: 'play', id: id, rect: '1280x720' });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'playing', 4000);
+            c.send({ cmd: 'subs', on: false });
+            await sleep(300);
+            assert.ok(!d.captioning && capLog() === null && !d.cur.subs, 'off: nothing');
+            c.send({ cmd: 'subs', on: true });
+            assert.deepStrictEqual(await c.waitFor((x) => x.ev === 'captions', 4000), { ev: 'captions', id: id, lang: 'en', kind: 'manual', cues: SUBS_CUES });
+            const a = capLog().argv;
+            assert.ok(a[0] === 'captions' && a[a.indexOf('--subs') + 1] === 'de' && a.slice(-2).join() === id + ',' + dir, a.join(' '));
+            await waitUntil(() => !d.captioning);
+            fs.unlinkSync(ctl + '.capjob.log');
+            c.clear();
+            c.send({ cmd: 'subs', on: true });
+            assert.strictEqual((await c.waitFor((x) => x.ev === 'captions', 4000)).id, id, 'on again: the cues again');
+            await sleep(300);
+            assert.ok(capLog() === null, 'no second job');
+        } finally {
+            clean();
+            if (d.cur) { c.send({ cmd: 'stop' }); await c.waitFor((x) => x.ev === 'state' && x.state === 'idle').catch(() => undefined); }
+            d.hl = null;
+            rmrf(dir);
+        }
+    });
+    await t('subtitles: `subs` {on} during a streamed play -> the captions job into its folder, the cues; a quality restart then fetches with --subs', async () => {
+        const capLog = () => { try { return JSON.parse(fs.readFileSync(ctl + '.capjob.log', 'utf8')); } catch (e) { return null; } };
+        const id = 'SUBSTOGSTR1', dir = path.join(cache, id);
+        const clean = () => [ctl + '.capjob', ctl + '.capjob.log'].forEach((f) => { try { fs.unlinkSync(f); } catch (e) { /* none */ } });
+        try {
+            clean();
+            fs.writeFileSync(ctl, ''); setMode('ok');
+            c.send({ cmd: 'hello', app: '0.7.4', lang: 'de' });
+            await waitUntil(() => d.hl === 'de');
+            await fetchPlay(id);
+            assert.strictEqual(fetchLog().argv.indexOf('--subs'), -1, 'started without subs');
+            c.send({ cmd: 'subs', on: true });
+            assert.deepStrictEqual(await c.waitFor((x) => x.ev === 'captions', 4000), { ev: 'captions', id: id, lang: 'en', kind: 'manual', cues: SUBS_CUES });
+            const a = capLog().argv;
+            assert.ok(a[0] === 'captions' && a[a.indexOf('--subs') + 1] === 'de' && a.slice(-2).join() === id + ',' + dir, a.join(' '));
+            c.clear();
+            c.send({ cmd: 'quality', quality: '480' });
+            await c.waitFor((x) => x.ev === 'state' && x.state === 'playing', 4000);
+            const f = fetchLog().argv;
+            assert.ok(f[f.indexOf('--height') + 1] === '480' && f[f.indexOf('--subs') + 1] === 'de', f.join(' '));
+        } finally {
+            clean();
+            if (d.cur) { c.send({ cmd: 'stop' }); await c.waitFor((x) => x.ev === 'state' && x.state === 'idle').catch(() => undefined); }
+            d.hl = null;
+            rmrf(dir);
+        }
     });
 
     await t('auth_status with no account: signed out', async () => {
@@ -2629,8 +2951,8 @@ async function main() {
     });
 
     await t('hello: service version and caps; lang / region kept for the connection; a bad one dropped, never refused', async () => {
-        const FROZEN = ['health', 'related', 'hist', 'ytdlp', 'remote', 'proxy', 'stream', 'download', 'loop'];
-        assert.deepStrictEqual(CAPS, ['related', 'hist', 'health', 'remote', 'ytdlp', 'download', 'proxy', 'loop'], 'what of the protocol answers for real (WP1: related, hist; WP4: health; WP9: remote; WP6: ytdlp; 0.5.0: download; 0.5.3: proxy, store or off; 0.5.8: loop)');
+        const FROZEN = ['health', 'related', 'hist', 'ytdlp', 'remote', 'proxy', 'stream', 'download', 'loop', 'subs', 'subs_toggle'];
+        assert.deepStrictEqual(CAPS, ['related', 'hist', 'health', 'remote', 'ytdlp', 'download', 'proxy', 'loop', 'subs', 'subs_toggle'], 'what of the protocol answers for real (WP1: related, hist; WP4: health; WP9: remote; WP6: ytdlp; 0.5.0: download; 0.5.3: proxy, store or off; 0.5.8: loop; 1.3.0: subs, subs_toggle)');
         assert.ok(CAPS.every((x) => FROZEN.indexOf(x) >= 0), 'caps only from the frozen names');
         c.clear();
         c.send({ cmd: 'hello', app: '0.4.0', lang: 'ru', region: 'RU' });
@@ -3742,7 +4064,7 @@ async function main() {
     });
 
     await t('VP9: ytdec exit 4 -> fetched again with --avc1 where it was, once; the next video straight to --avc1; again: audio only', async () => {
-        fs.writeFileSync(ctl, ''); setMode('ok');
+        fs.writeFileSync(ctl, ''); setMode('stall');            // no frame decoded yet: VP9 never worked here
         const id = 'VP9CODEC001';
         await fetchPlay(id);
         assert.ok(fetchLog().argv.indexOf('--avc1') < 0);
@@ -3775,6 +4097,27 @@ async function main() {
         assert.ok(fetchLog().argv.indexOf('--avc1') > 0, fetchLog().argv.join(' '));
         await idle();
         noAvc1(d); d.codecRetry = null;
+    });
+
+    await t('U8J9FH: exit 4 on a video ytdec decoded before (back from a long pause): restarted once at the clock, VP9 kept, no codec.json', async () => {
+        fs.writeFileSync(ctl, ''); setMode('ok');
+        const cf = path.join(stateDir, 'codec.json');
+        try { fs.unlinkSync(cf); } catch (e) { /* none */ }
+        await fetchPlay('VP9DECODED1');
+        tick(5000); await sleep(500);                            // stats: frames of this video decoded here
+        assert.strictEqual(d.framesOf, 'VP9DECODED1');
+        c.clear(); logs.length = 0;
+        const pid = fetchLog().pid;
+        setMode('codec');
+        d.child.kill('SIGKILL');                                 // death 1, then the new ytdec: exit 4 (no frame out of it)
+        await waitUntil(() => logs.some((l) => /exit 4 on a video it decoded before/.test(l)), 4000);
+        await sleep(300);
+        assert.ok(!logs.some((l) => /H\.264 from now on/.test(l)), logs.join('\n'));
+        assert.strictEqual(d.avc1Only, false, 'VP9 kept');
+        assert.ok(!fs.existsSync(cf), 'no codec.json');
+        assert.strictEqual(fetchLog().pid, pid, 'not fetched again as H.264');
+        assert.strictEqual(d.state, 'playing', 'the sound plays on');
+        await idle();
     });
 
     await t('VP9: exit 4 before the first tick (a refused plugin): fetched again as H.264 at the place the play was resuming to', async () => {
@@ -4641,6 +4984,35 @@ async function main() {
             await waitUntil(() => fs.existsSync(path.join(dcache, 'thumbs', 'DLVIDEO0001.rgba')) && fs.existsSync(path.join(dcache, 'thumbs', 'DLVIDEO0002.rgba')));
         });
 
+        await t('subtitles: download subs:true -> its marker keeps hello\'s lang, its fetch gets --subs <lang>; none without; nothing sent while nothing plays; played later: its captions.json sent', async () => {
+            const argv = () => JSON.parse(fs.readFileSync(dctl + '.log', 'utf8')).argv;
+            try {   // (failed: the fake download must not run on, every later download test would wait behind it)
+                dc.send({ cmd: 'hello', app: '0.7.0', lang: 'fr' });
+                await waitUntil(() => dd.hl === 'fr');
+                fs.writeFileSync(dctl, '');
+                send({ cmd: 'download', id: 'SUBSDLVID01', meta: { title: 'S' }, subs: true });
+                await waitUntil(() => dd.dl && dd.dl.id === 'SUBSDLVID01' && fs.existsSync(path.join(vdir('SUBSDLVID01'), 'captions.json')));
+                assert.strictEqual(marker('SUBSDLVID01').subs, 'fr', 'in the marker (the queue, a reboot)');
+                const a = argv();
+                assert.ok(a.indexOf('--subs') > 0 && a[a.indexOf('--subs') + 1] === 'fr', a.join(' '));
+                await sleep(200);
+                assert.ok(!dc.evs.some((x) => x.ev === 'captions'), 'nothing playing: nothing sent');
+                fs.writeFileSync(dctl, 'done');
+                await ready('SUBSDLVID01');
+                send({ cmd: 'download', id: 'NOSUBSDLV01', meta: { title: 'N' } });
+                await ready('NOSUBSDLV01');
+                assert.strictEqual(argv().indexOf('--subs'), -1, argv().join(' '));
+                assert.strictEqual(marker('NOSUBSDLV01').subs, undefined);
+                send({ cmd: 'play', id: 'SUBSDLVID01', rect: '1280x720', subs: true });
+                assert.deepStrictEqual(await dc.waitFor((x) => x.ev === 'captions', 4000), { ev: 'captions', id: 'SUBSDLVID01', lang: 'en', kind: 'manual', cues: SUBS_CUES });
+                send({ cmd: 'stop' });
+                await dc.waitFor((x) => x.ev === 'state' && x.state === 'idle');
+                dd.hl = null;
+                ['SUBSDLVID01', 'NOSUBSDLV01'].forEach((id) => dc.send({ cmd: 'remove', id: id }));
+                await lib((x) => !x.some((y) => y.id === 'SUBSDLVID01' || y.id === 'NOSUBSDLV01'));
+            } finally { fs.writeFileSync(dctl, 'done'); dd.hl = null; }
+        });
+
         await t('downloads: none starts under 4 GB free (nor when the free space cannot be read); the item says so', async () => {
             assert.strictEqual(dd.opts.minFreeMb, 4096, 'the default floor');
             free = 4095;
@@ -4773,6 +5145,24 @@ async function main() {
             assert.strictEqual(has(/^download NETVIDEO001: .*HTTP Error 429: Too Many Requests \(1\/3\)$/), 1, 'counted, tried 3 times: not given up as an age check');
             send({ cmd: 'remove', id: 'NETVIDEO001' });
             await lib((x) => !x.some((y) => y.id === 'NETVIDEO001'));
+        });
+
+        await t('downloads: YouTube refusing the connection: not counted, kept, the queue waits (no next one asked); then both come', async () => {
+            const BOT = "YouTube is blocking this connection as a bot: try another network (Wi-Fi or another phone)";
+            try {
+                fs.writeFileSync(dctl, 'err:' + BOT);
+                send({ cmd: 'download', id: 'BOTVIDEO001' });
+                send({ cmd: 'download', id: 'BOTVIDEO002' });
+                await waitUntil(() => has(/^download BOTVIDEO001: YouTube is blocking .* - waiting$/) === 1);
+                await sleep(400);
+                assert.strictEqual(has(/^download BOTVIDEO00[12]: started$/), 1, 'one refusal, not one per video');
+                assert.ok(!item('BOTVIDEO001').error && !marker('BOTVIDEO001').failed && !(dd.dlFails || {}).BOTVIDEO001, 'not given up');
+                fs.writeFileSync(dctl, 'done');
+                dd.botUntil = 0;
+                await ready('BOTVIDEO001');
+                await ready('BOTVIDEO002');
+            } finally { dd.botUntil = 0; fs.writeFileSync(dctl, 'done'); }
+            for (const id of ['BOTVIDEO001', 'BOTVIDEO002']) { send({ cmd: 'remove', id: id }); await lib((x) => !x.some((y) => y.id === id)); }
         });
 
         await t('downloads: after a reboot a cut one (.part files) is fetched again from scratch; done ones stay ready', async () => {

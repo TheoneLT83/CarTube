@@ -13,6 +13,10 @@
  *                         absent or [] = none); meta: ["125K views","1 day ago"] as the service words them
  *                         channels{items:[{id,title,handle}]|error}: every subscription, A-Z
  *                         channel{id,items,shelves|error}: a channel's page
+ *                         hello{service,caps}: what the service answers beyond the above (caps subs, subs_toggle: subtitles)
+ *                         captions{id,lang,kind,cues:[[ms,ms,text]]}: the playing video's subtitles, when asked with
+ *                         play{subs:"<language>"} or subs{on,lang}
+ *                         net_changed{}: the car is on another connection than the one YouTube refused
  *          Thumbs are asked lazily (Model.wantThumb, from the screens' draw path): only for the tiles drawn.
  *          The daemon signs in itself (TV device sign-in) and keeps the tokens; none come here.
  *          The daemon stops playback within 1 s of this socket closing, so the app keeps it open hidden too.
@@ -63,7 +67,7 @@ class Ctl {
             this.buf = this.buf.slice(i + 1);
             if (!line.trim()) continue;
             let m;
-            try { m = JSON.parse(line); } catch (e) { this.log.warn('cartube-d: bad line ' + line.slice(0, 80)); continue; }
+            try { m = JSON.parse(line); } catch (e) { this.log.warn('cartube-d: bad line ' + (line.indexOf('"captions"') >= 0 ? '(captions)' : line.slice(0, 80))); continue; }
             if (m && typeof m.ev === 'string') this._emit('msg', m);
         }
     }
@@ -104,6 +108,9 @@ class Model {
         this.pos = {};               // id -> {ms, total, done, title, channel, duration_s}: where each video was left
         this.resume = [];            // Continue watching: started, not finished, newest first
         this.extras = null;          // the playing video's {id, chapters: [[ms, title]], segments: [[ms, ms, category]]}
+        this.captions = null;        // the playing video's subtitles: {id, cues: [[ms, ms, text]]} sorted
+        this.caps = [];              // the service's (hello)
+        this.errorBot = 0;           // when YouTube refused the connection, if that was the last play's error
         this.toast = null;           // {text, until}: a skipped sponsor
         this.chans = null;           // the subscribed channels: {items:[{id,title,handle}], loading, error, t}
         this.chan = null;            // the channel page shown: {id, title, items, shelves, loading, error, t}
@@ -114,8 +121,8 @@ class Model {
 
     setConnected(on) {
         this.connected = on;
-        if (on) { this.send({ cmd: 'status' }); this.send({ cmd: 'auth_status' }); this.send({ cmd: 'positions' }); this.videoOn = null; this._video(); if (this.wantLoop) this.send({ cmd: 'loop', on: true }); } else {
-            this.searching = false; this.state = 'idle'; this.pending.clear();
+        if (on) { this.send({ cmd: 'status' }); this.send({ cmd: 'auth_status' }); this.send({ cmd: 'hello' }); this.send({ cmd: 'positions' }); this.videoOn = null; this._video(); if (this.wantLoop) this.send({ cmd: 'loop', on: true }); } else {
+            this.searching = false; this.state = 'idle'; this.pending.clear(); this.caps = []; this.captions = null;
             this.auth = { state: 'unknown', code: null, url: null, msg: null };
             Object.keys(this.feeds).forEach((w) => { this.feeds[w].loading = false; });
         }
@@ -140,6 +147,7 @@ class Model {
             if (typeof m.pct === 'number') this.pct = m.pct;
             // another video than the one asked (the daemon's own, after an app restart): title and channel from a list;
             // either way the daemon's title wins unless it is only the id (said while preparing)
+            if (m.id !== undefined && this.captions && this.captions.id !== m.id) this.captions = null;
             if (m.id !== undefined && m.id !== this.id) { const r = this.item(m.id); this.id = m.id; this.title = r ? String(r.title || '') : ''; this.channel = r ? String(r.channel || '') : ''; }
             const t = m.title === undefined ? '' : String(m.title || '');
             if (t && (t !== this.id || !this.title)) this.title = t;
@@ -189,6 +197,11 @@ class Model {
         } else if (m.ev === 'extras') {
             this.extras = { id: String(m.id), chapters: (Array.isArray(m.chapters) ? m.chapters : []).filter((c) => Array.isArray(c) && c[0] >= 0),
                 segments: (Array.isArray(m.segments) ? m.segments : []).filter((c) => Array.isArray(c) && c[1] > c[0]) };
+        } else if (m.ev === 'hello') {
+            this.caps = Array.isArray(m.caps) ? m.caps : [];
+        } else if (m.ev === 'captions') {   // (never logged: the text is the viewer's)
+            if (typeof m.id !== 'string' || !Array.isArray(m.cues) || (this.id && m.id !== this.id)) return;   // a late one of the last video
+            this.captions = { id: m.id, cues: m.cues.filter((c) => Array.isArray(c) && c[0] >= 0 && c[1] > c[0] && typeof c[2] === 'string').sort((a, b) => a[0] - b[0]) };
         } else if (m.ev === 'retry') {
             if (m.id === this.id) this.retry = Number(m.n) || 1;   // the fetch failed (the network): the daemon tries again
         } else if (m.ev === 'skipped') {
@@ -200,7 +213,9 @@ class Model {
         } else if (m.ev === 'error') {
             // a daemon older than the account commands: no sign-in, nothing wrong with playback
             if (/^unknown cmd (auth|auth_status|sign_out|feed)$/.test(m.msg)) { this.auth = { state: 'unsupported', code: null, url: null, msg: null }; this._changed(); return; }
+            if (m.msg === 'unknown cmd hello') return;   // (an older service: no caps)
             this.error = String(m.msg || 'error');
+            this.errorBot = /^fetch: .*blocking this connection/.test(this.error) ? Date.now() : 0;   // (ytfetch.py's BOT_MSG)
             if (this.searching) { this.searching = false; this.searchError = this.error; }
         } else return;
         this._changed();
@@ -227,6 +242,18 @@ class Model {
         let c = null;
         x.chapters.forEach((k) => { if (k[0] <= this.elapsed) c = k; });
         return c ? String(c[1]) : null;
+    }
+    /** the service has subtitles */
+    canSubs() { return this.caps.indexOf('subs_toggle') >= 0; }
+    /** Subtitles switched on while a video plays: its captions are asked for (lang: "de", or "-" for the video's own) */
+    subs(lang) { return this.canSubs() && this.active() ? this.send({ cmd: 'subs', on: true, lang }) : false; }
+    /** the subtitle at ms, or null: the last one starting by then, while it lasts */
+    cueAt(ms) {
+        const c = this.captions;
+        if (!c || c.id !== this.id) return null;
+        let lo = 0, hi = c.cues.length - 1, at = -1;
+        while (lo <= hi) { const k = (lo + hi) >> 1; if (c.cues[k][0] <= ms) { at = k; lo = k + 1; } else hi = k - 1; }
+        return at >= 0 && ms < c.cues[at][1] ? c.cues[at][2] : null;
     }
     /** a stream lookup ahead of a likely play (the daemon skips cached and fresh ones) */
     prefetch(id) { return this.connected && this._known(id) ? this.send({ cmd: 'prefetch', id }) : false; }
@@ -257,7 +284,7 @@ class Model {
     /** o: { quality, skip } (the settings), sent as they are */
     play(id, rect, fill, it, o) {
         const r = it || this.item(id);
-        this.id = id; this.title = r ? String(r.title || '') : ''; this.channel = r ? String(r.channel || '') : ''; this.state = 'preparing'; this.pct = 0; this.elapsed = 0; this.total = 0; this.error = null; this.retry = 0;
+        this.id = id; this.title = r ? String(r.title || '') : ''; this.channel = r ? String(r.channel || '') : ''; this.state = 'preparing'; this.pct = 0; this.elapsed = 0; this.total = 0; this.error = null; this.errorBot = 0; this.retry = 0; this.captions = null;
         this._changed();
         // the account's own resume point (the tile's), used by the daemon when this car never played it
         return this.send(Object.assign({ cmd: 'play', id, rect, fill: !!fill }, r && r.start_s > 0 ? { at: r.start_s * 1000 } : {}, o || {}));
