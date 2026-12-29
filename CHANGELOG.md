@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.1 (app)
+
+- **Settings**: a new page in the look of the other apps. Settings are in four groups (Video, While driving, Skip parts of
+  videos, Lists and battery), and the choices of the one in hand show beside it. SponsorBlock's six rows have a group of
+  their own.
+- The account page (Settings) in the same look.
+- Settings and the account page use less CPU: drawn again when something moves or is pressed, else once a second.
+
 ## 1.1.0 (app) and 1.3.0 (service)
 
 RideTube's app 0.7.2 to 0.7.5 and service 0.5.13 to 0.5.16 (JustAnotherPU):

@@ -346,7 +346,11 @@ class Display {
         if (!this.sheet) this.saved = this.app;          // the app's last frame, back when the sheet closes
         this.sheetHead = false;
         this.sheet = sheet; this.sheetDown = -1;
-        if (!this.sheetTimer) this.sheetTimer = setInterval(() => this._paintSheet(), 33);   // scrolling glides
+        if (!this.sheetTimer) this.sheetTimer = setInterval(() => {
+            // a sheet that says it is still is drawn once a second (a value another source changed)
+            if (this.sheet && this.sheet.moving && !this.sheet.moving() && Date.now() - this.sheetAt < 1000) return;
+            this._paintSheet();
+        }, 33);
         this._paintSheet();
         return true;
     }
@@ -373,6 +377,7 @@ class Display {
         if (!this.active() || !this.place.full) return;
         const L = this.last, sc = this.place.scale;
         if (!L) return;
+        this.sheetAt = Date.now();
         const r = this.sheetRec && this.sheetRec.textScale === sc ? this.sheetRec : (this.sheetRec = new Recorder(PAGE.w, PAGE.h, { textScale: sc }));
         r.reset();
         r.extra = this.place.extra || 0;
@@ -588,7 +593,7 @@ class Display {
                 if (this.axis) { this.samples.push({ t: Date.now(), x, y }); if (this.samples.length > 8) this.samples.shift(); }
                 if (this.sheet && this.sheet.scroll && !bar && this.downAt) {
                     if (!this.dragging && Math.abs(y - this.downAt.y) > 14) this.dragging = true;
-                    if (this.dragging) { this.sheet.scroll(this.lastY - y); this._paintSheet(); }
+                    if (this.dragging) { this.sheet.scroll(this.lastY - y, x); this._paintSheet(); }
                 }
                 this.lastX = x; this.lastY = y;
             } else if (phase === 3) {
